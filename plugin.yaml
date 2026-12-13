@@ -1,0 +1,43 @@
+name: capability-leases
+version: "1.0.0"
+manifest_version: 2
+api_version: 1
+description: "Time-bounded HMAC-SHA256 capability leases, pre/post tool call governance hooks, and offline OWASP LLM & Agentic manifest auditing."
+author: "1nc0gn30 (Zoth Studio)"
+license: MIT
+homepage: "https://github.com/1nc0gn30/hermes-capability-leases"
+tags:
+  - security
+  - governance
+  - capabilities
+  - leases
+  - owasp
+  - audit
+requires_hermes: ">=0.21.5"
+provides_tools:
+  - lease_issue
+  - lease_verify
+  - lease_revoke
+  - lease_list
+  - lease_audit_owasp
+provides_hooks:
+  - pre_tool_call
+  - post_tool_call
+requires_env: []
+config_schema:
+  enforcement_mode:
+    type: str
+    default: audit
+    choices:
+      - audit
+      - approve
+      - enforce
+    description: "Governance mode for pre_tool_call: 'audit' (log only), 'approve' (escalate unleased sensitive capabilities to human approval), or 'enforce' (block unleased sensitive capabilities)."
+  default_ttl_s:
+    type: int
+    default: 900
+    description: "Default lease time-to-live in seconds when not explicitly provided (60-86400)."
+  allow_agent_issue:
+    type: bool
+    default: false
+    description: "Whether the agent may call lease_issue directly. When false (default), lease issuance requires the human operator via /leases grant."
