@@ -8,7 +8,6 @@ import os
 import sqlite3
 import stat
 import sys
-import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -112,10 +111,19 @@ def test_manifest_and_pyproject_contract():
     for hook_name in ("pre_tool_call", "post_tool_call"):
         assert f"- {hook_name}" in yaml_text
 
-    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert "project" not in pyproject
-    assert "build-system" not in pyproject
-    assert pyproject["tool"]["pytest"]["ini_options"]["testpaths"] == ["tests"]
+    pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert "[project]" not in pyproject_text
+    assert "[build-system]" not in pyproject_text
+    assert 'testpaths = ["tests"]' in pyproject_text
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # Python 3.10 fallback
+        tomllib = None
+    if tomllib is not None:
+        pyproject = tomllib.loads(pyproject_text)
+        assert "project" not in pyproject
+        assert "build-system" not in pyproject
+        assert pyproject["tool"]["pytest"]["ini_options"]["testpaths"] == ["tests"]
 
 
 def test_register_full_context_and_parity(plugin_env):
