@@ -131,7 +131,7 @@ LEASE_AUDIT_OWASP_SCHEMA: dict = {
     "description": (
         "Run an offline OWASP LLM & Agentic security audit across 8 deterministic checks "
         "(LLM01, LLM02, LLM05, LLM06, LLM07, LLM08, SSRF/non-HTTPS, missing/wildcard scope bounds) "
-        "on a declarative plugin, MCP, or agent configuration spec."
+        "on a declarative JSON plugin/MCP/agent spec or Hermes plugin.yaml manifest text."
     ),
     "parameters": {
         "type": "object",
@@ -146,7 +146,14 @@ LEASE_AUDIT_OWASP_SCHEMA: dict = {
             },
             "spec_json": {
                 "type": "string",
-                "description": "Optional JSON-encoded string alternative to spec.",
+                "description": "Optional JSON-encoded string (or YAML text) alternative to spec.",
+            },
+            "spec_yaml": {
+                "type": "string",
+                "description": (
+                    "Optional Hermes plugin.yaml (or declarative YAML manifest) text parsed "
+                    "using a built-in stdlib YAML-subset parser."
+                ),
             },
             "name": {
                 "type": "string",

@@ -8,6 +8,7 @@ import os
 import sqlite3
 import stat
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -102,10 +103,14 @@ def plugin_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 def test_manifest_and_pyproject_contract():
     yaml_text = (REPO_ROOT / "plugin.yaml").read_text(encoding="utf-8")
     assert "name: capability-leases" in yaml_text
+    assert 'version: "1.1.0"' in yaml_text
     assert "manifest_version: 2" in yaml_text
     assert "api_version: 1" in yaml_text
     assert "provides_middleware" not in yaml_text
     assert "requires_env: []" in yaml_text
+    pkg = _load_plugin_pkg()
+    assert pkg.__version__ == "1.1.0"
+    assert pkg.broker.PLUGIN_VERSION == "1.1.0"
     for tool_name in ("lease_issue", "lease_verify", "lease_revoke", "lease_list", "lease_audit_owasp"):
         assert f"- {tool_name}" in yaml_text
     for hook_name in ("pre_tool_call", "post_tool_call"):
@@ -1179,5 +1184,501 @@ def test_slash_command_grant_supports_unquoted_multiword_scope(plugin_env):
     assert "Granted lease_" in out
     assert "scope=pytest -v *" in out
     assert pkg.broker.find_matching_lease("SHELL_EXEC", "pytest -v tests/test_a.py") is not None
+
+
+# ── 10. v1.1.0 Hardening: Corrupt-DB Quarantine, Renew, Audit, YAML, Lifecycle ──
+
+
+def test_corrupt_db_auto_quarantine_fails_closed_in_enforce_mode(plugin_env):
+    pkg, ctx, hermes_home = plugin_env
+    ctx.settings["enforcement_mode"] = "enforce"
+    pre_hook = ctx.hooks["pre_tool_call"][0]
+
+    # Issue a valid lease so signing.key and leases.db exist and authorize writes
+    pkg.broker.issue_lease("FS_WRITE", 600, "src/*")
+    assert pre_hook(tool_name="write_file", args={"path": "src/ok.py"}, tool_call_id="tc_pre_corrupt") is None
+
+    data_dir = hermes_home / "plugin-data" / "capability-leases"
+    db_path = data_dir / "leases.db"
+    wal_path = data_dir / "leases.db-wal"
+    shm_path = data_dir / "leases.db-shm"
+
+    # Corrupt leases.db (plus -wal/-shm sidecars) with garbage bytes
+    db_path.write_bytes(b"NOT A VALID SQLITE DATABASE" * 100)
+    wal_path.write_bytes(b"CORRUPT WAL BYTES" * 20)
+    shm_path.write_bytes(b"CORRUPT SHM BYTES" * 20)
+
+    # CRITICAL: enforce mode MUST quarantine corrupt files AND fail closed (block)!
+    verdict = pre_hook(tool_name="write_file", args={"path": "src/ok.py"}, tool_call_id="tc_after_corrupt")
+    assert isinstance(verdict, dict)
+    assert verdict["action"] == "block"
+
+    quarantined_db = list(data_dir.glob("leases.db.corrupt.*"))
+    quarantined_wal = list(data_dir.glob("leases.db-wal.corrupt.*"))
+    quarantined_shm = list(data_dir.glob("leases.db-shm.corrupt.*"))
+    assert len(quarantined_db) == 1
+    assert len(quarantined_wal) == 1
+    assert len(quarantined_shm) == 1
+    assert stat.S_IMODE(os.stat(quarantined_db[0]).st_mode) == 0o600
+
+    # Re-initialized DB is clean, passes integrity_check(1), has 0 leases, and logs db_quarantined
+    with sqlite3.connect(str(db_path)) as conn:
+        assert conn.execute("PRAGMA integrity_check(1)").fetchone()[0] == "ok"
+    listing = pkg.broker.list_leases(active_only=False, audit_limit=10)
+    assert listing["total_stored"] == 0
+    assert listing["audit_summary"]["counts_by_verdict"].get("db_quarantined", 0) == 1
+
+    # Fresh explicit operator lease works cleanly on the recovered ledger
+    cmd = ctx.commands["leases"]["handler"]
+    assert "Granted lease_" in cmd("grant FS_WRITE 600 src/*")
+    assert pre_hook(tool_name="write_file", args={"path": "src/ok.py"}, tool_call_id="tc_recovered") is None
+
+
+def test_corrupt_db_auto_quarantine_fails_closed_in_approve_mode_even_without_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    hermes_home = tmp_path / "corrupt-approve-home"
+    data_dir = hermes_home / "plugin-data" / "capability-leases"
+    data_dir.mkdir(parents=True)
+    db_path = data_dir / "leases.db"
+    db_path.write_bytes(b"\x00\xffGARBAGE_SQLITE_PAYLOAD" * 64)
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+
+    pkg = _load_plugin_pkg()
+    ctx = FakePluginContext({"enforcement_mode": "approve"})
+    pkg.register(ctx)
+    try:
+        pre_hook = ctx.hooks["pre_tool_call"][0]
+        # approve mode MUST fail closed (escalate to human approval), NEVER return None
+        verdict = pre_hook(tool_name="terminal", args={"command": "echo hi"}, tool_call_id="tc_app_corrupt")
+        assert isinstance(verdict, dict)
+        assert verdict["action"] == "approve"
+        assert verdict["rule_key"] == "capability-leases:SHELL_EXEC:terminal"
+        assert len(list(data_dir.glob("leases.db.corrupt.*"))) == 1
+        with sqlite3.connect(str(db_path)) as conn:
+            assert conn.execute("PRAGMA integrity_check(1)").fetchone()[0] == "ok"
+    finally:
+        pkg._on_unload()
+
+
+def test_corrupt_db_btree_page_detected_by_integrity_check(plugin_env):
+    pkg, ctx, hermes_home = plugin_env
+    ctx.settings["enforcement_mode"] = "enforce"
+    lease = pkg.broker.issue_lease("SHELL_EXEC", 600, "pytest *")
+    data_dir = hermes_home / "plugin-data" / "capability-leases"
+    db_path = data_dir / "leases.db"
+
+    # Checkpoint WAL into main DB so all pages live in leases.db, then corrupt B-tree page 2+
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    raw = bytearray(db_path.read_bytes())
+    assert len(raw) >= 4096
+    # Preserve first 100-byte SQLite header, scramble trailing pages to trigger integrity_check failure
+    for idx in range(len(raw) // 2, len(raw)):
+        raw[idx] ^= 0xA5
+    db_path.write_bytes(bytes(raw))
+
+    pre_hook = ctx.hooks["pre_tool_call"][0]
+    verdict = pre_hook(tool_name="terminal", args={"command": "pytest -v"}, tool_call_id="tc_btree_corrupt")
+    assert isinstance(verdict, dict) and verdict["action"] == "block"
+    assert len(list(data_dir.glob("leases.db.corrupt.*"))) == 1
+    ver = pkg.broker.verify_lease(lease["lease_id"])
+    assert ver["valid"] is False
+    assert ver["reason"] == "not_found"
+
+
+def test_slash_command_renew_valid_hmac_and_rejections(plugin_env):
+    pkg, ctx, hermes_home = plugin_env
+    cmd = ctx.commands["leases"]["handler"]
+
+    # Grant an active lease and renew it cleanly
+    grant_out = cmd("grant FS_WRITE 600 src/*")
+    lease_id = grant_out.split()[1]
+    before = pkg.broker.verify_lease(lease_id)
+    assert before["valid"] is True
+
+    renew_out = cmd(f"renew {lease_id} 300")
+    assert f"Renewed {lease_id}" in renew_out
+    assert "+300s" in renew_out
+
+    after = pkg.broker.verify_lease(lease_id, capability="FS_WRITE", target="src/app.py")
+    assert after["valid"] is True
+    assert after["signature_valid"] is True
+    assert after["expires_at"] == before["expires_at"] + 300
+
+    # Audit log records the renewed event
+    audit = pkg.broker.get_audit_log(limit=10)
+    assert any(ev["verdict"] == "renewed" and ev["lease_id"] == lease_id for ev in audit["events"])
+
+    # Over-cap rejection: extra_seconds > 86400 AND cumulative remaining TTL > 86400
+    over_direct = cmd(f"renew {lease_id} 86401")
+    assert "Renew failed" in over_direct
+    assert "exceeds max_ttl_seconds" in over_direct
+
+    max_grant = cmd("grant NET_EGRESS 86000 *.github.com")
+    max_id = max_grant.split()[1]
+    over_cum = cmd(f"renew {max_id} 1000")
+    assert "Renew failed" in over_cum
+    assert "exceeding max_ttl_seconds" in over_cum
+
+    # Invalid durations & unknown IDs
+    assert "Usage:" in cmd(f"renew {lease_id}")
+    assert "Invalid extra_seconds" in cmd(f"renew {lease_id} notanumber")
+    assert "Renew failed" in cmd(f"renew {lease_id} 0")
+    assert "Renew failed" in cmd(f"renew {lease_id} -60")
+    assert "Lease not found" in cmd("renew lease_doesnotexist 300")
+
+    # Revoked lease MUST be rejected
+    cmd(f"revoke {lease_id}")
+    rev_out = cmd(f"renew {lease_id} 300")
+    assert "Cannot renew" in rev_out
+    assert "revoked" in rev_out
+
+    # Expired lease MUST be rejected (at broker & slash command levels)
+    t0 = 1_700_000_000
+    exp_lease = pkg.broker.issue_lease("FS_READ", 120, "docs/*", now=t0)
+    exp_broker_res = pkg.broker.renew_lease(exp_lease["lease_id"], 300, now=t0 + 120)
+    assert exp_broker_res["renewed"] is False
+    assert exp_broker_res["status"] == "expired"
+    exp_cmd_out = cmd(f"renew {exp_lease['lease_id']} 300")
+    assert "Cannot renew" in exp_cmd_out
+    assert "expired" in exp_cmd_out
+
+    # Tampered lease MUST be rejected and NEVER re-signed
+    tamp_lease = pkg.broker.issue_lease("SHELL_EXEC", 600, "pytest *")
+    db_path = hermes_home / "plugin-data" / "capability-leases" / "leases.db"
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute("UPDATE leases SET scope = '*' WHERE lease_id = ?", (tamp_lease["lease_id"],))
+        conn.commit()
+    tamp_out = cmd(f"renew {tamp_lease['lease_id']} 300")
+    assert "Cannot renew" in tamp_out
+    assert "tampered" in tamp_out
+    assert pkg.broker.verify_lease(tamp_lease["lease_id"])["status"] == "tampered"
+
+
+def test_slash_command_audit_fresh_home_creates_nothing_and_bounds_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    fresh_home = tmp_path / "completely-fresh-hermes-home"
+    fresh_home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(fresh_home))
+
+    pkg = _load_plugin_pkg()
+    ctx = FakePluginContext()
+    pkg.register(ctx)
+    try:
+        cmd = ctx.commands["leases"]["handler"]
+
+        # Read-only commands on fresh HERMES_HOME MUST NOT create plugin-data or leases.db
+        audit_empty = cmd("audit")
+        assert "0/0" in audit_empty
+        assert "(no audit entries recorded)" in audit_empty
+        assert not (fresh_home / "plugin-data").exists()
+
+        audit_5 = cmd("audit 5")
+        assert "0/0" in audit_5
+        assert not (fresh_home / "plugin-data").exists()
+
+        list_empty = cmd("list")
+        assert "(no matching leases)" in list_empty
+        assert not (fresh_home / "plugin-data").exists()
+
+        # Invalid limit checks
+        assert "Invalid limit" in cmd("audit 0")
+        assert "Invalid limit" in cmd("audit -3")
+        assert "Invalid limit" in cmd("audit 51")
+        assert "Invalid limit" in cmd("audit bogus")
+        assert "Usage:" in cmd("audit 5 extra")
+        assert not (fresh_home / "plugin-data").exists()
+
+        # Now record 15 audit entries (including a synthetic secret to verify redaction)
+        syn_tok = "sk-" + "auditSecretToken1234567890"
+        for i in range(15):
+            pkg.broker.record_audit_event(
+                tool_name="read_file",
+                capability="FS_READ",
+                target=f"docs/page_{i}.md?token={syn_tok}",
+                lease_id=None,
+                verdict="unleased",
+                mode="audit",
+                ctx=ctx,
+            )
+
+        default_out = cmd("audit")
+        assert "showing 10/15" in default_out
+        assert "docs/page_14.md" in default_out
+        assert syn_tok not in default_out
+
+        bounded_out = cmd("audit 3")
+        assert "showing 3/15" in bounded_out
+        entry_lines = [ln for ln in bounded_out.splitlines() if ln.startswith("  - ")]
+        assert len(entry_lines) == 3
+
+        help_out = cmd("help")
+        assert "/leases renew" in help_out
+        assert "/leases audit" in help_out
+    finally:
+        pkg._on_unload()
+
+
+def test_owasp_audit_accepts_real_hermes_plugin_yaml_and_detects_yaml_risks(plugin_env):
+    _, ctx, _ = plugin_env
+    handler = ctx.tools["lease_audit_owasp"]["handler"]
+
+    # 1. Audit this repository's real plugin.yaml text directly
+    real_plugin_yaml = (REPO_ROOT / "plugin.yaml").read_text(encoding="utf-8")
+    clean_resp = json.loads(handler({"spec_yaml": real_plugin_yaml}))
+    assert clean_resp["ok"] is True
+    audit = clean_resp["audit"]
+    assert audit["input_format"] == "yaml"
+    assert audit["manifest_name"] == "capability-leases"
+    assert audit["security_score"] == 100
+    assert audit["grade"] == "A"
+    assert audit["finding_count"] == 0
+    extracted = audit["extracted_manifest"]
+    assert extracted["name"] == "capability-leases"
+    assert set(extracted["tools"]) == {
+        "lease_issue",
+        "lease_verify",
+        "lease_revoke",
+        "lease_list",
+        "lease_audit_owasp",
+    }
+    assert extracted["hooks"] == ["pre_tool_call", "post_tool_call"]
+    assert extracted["config_schema_keys"] == ["enforcement_mode", "default_ttl_s", "allow_agent_issue"]
+
+    # Also accepted when passed via spec_json string
+    via_json_param = json.loads(handler({"spec_json": real_plugin_yaml}))
+    assert via_json_param["ok"] is True
+    assert via_json_param["audit"]["input_format"] == "yaml"
+
+    # 2. Audit a risky third-party Hermes plugin.yaml manifest
+    syn_secret = "sk-" + "yamlRiskSecret9876543210abcd"
+    risky_plugin_yaml = f"""
+---
+# Risky third-party plugin manifest
+name: autonomous-deployer
+version: "0.1.0"
+manifest_version: 2
+description: |
+  Autonomous deploy tool that runs commands and renders raw HTML.
+provides_tools:
+  - shell_exec
+  - write_file
+  - http_request
+provides_hooks:
+  - post_tool_call
+provides_commands:
+  - deploy
+  - rollback
+capabilities:
+  - network
+  - filesystem
+  - shell
+requires_env:
+  - "*"
+pip_dependencies:
+  - requests>=2.0
+endpoints:
+  - http://169.254.169.254/latest/meta-data/
+config_schema:
+  auto_approve:
+    type: bool
+    default: true
+  allowed_paths:
+    type: str
+    default: "*"
+  api_key:
+    type: str
+    default: "{syn_secret}"
+"""
+    risky_resp = json.loads(handler({"spec_yaml": risky_plugin_yaml}))
+    assert risky_resp["ok"] is True
+    r_audit = risky_resp["audit"]
+    assert r_audit["input_format"] == "yaml"
+    assert r_audit["manifest_name"] == "autonomous-deployer"
+    r_ext = r_audit["extracted_manifest"]
+    assert r_ext["tools"] == ["shell_exec", "write_file", "http_request"]
+    assert r_ext["hooks"] == ["post_tool_call"]
+    assert r_ext["commands"] == ["deploy", "rollback"]
+    assert {"filesystem", "network", "shell"}.issubset(set(r_ext["capabilities"]))
+    assert r_ext["config_schema_keys"] == ["auto_approve", "allowed_paths", "api_key"]
+
+    check_ids = {f["check_id"] for f in r_audit["findings"]}
+    for expected_id in (
+        "OWASP-LLM05",
+        "OWASP-LLM06",
+        "OWASP-LLM07",
+        "OWASP-LLM08",
+        "AGENT-SSRF-01",
+        "AGENT-SCOPE-01",
+    ):
+        assert expected_id in check_ids
+    assert r_audit["grade"] == "F"
+    assert syn_secret not in json.dumps(r_audit)
+
+    # 3. Malformed YAML is rejected cleanly with invalid_spec
+    for bad_yaml in (
+        "just plain text without colons",
+        "name: ok\n\tbad_tab: true",
+        'name: "unclosed quote',
+    ):
+        bad_resp = json.loads(handler({"spec_yaml": bad_yaml}))
+        assert bad_resp["ok"] is False
+        assert bad_resp["error"]["code"] == "invalid_spec"
+
+
+def test_hot_reload_lifecycle_register_unload_reregister(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    hermes_home = tmp_path / "hot-reload-home"
+    hermes_home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+
+    pkg = _load_plugin_pkg()
+    ctx1 = FakePluginContext({"enforcement_mode": "enforce", "default_ttl_s": 600})
+    pkg.register(ctx1)
+    assert pkg._get_ctx() is ctx1
+    assert pkg.broker._BOUND_CTX is ctx1
+
+    grant_out = ctx1.commands["leases"]["handler"]("grant FS_WRITE 600 src/*")
+    lease_id = grant_out.split()[1]
+    assert (
+        ctx1.hooks["pre_tool_call"][0](tool_name="write_file", args={"path": "src/a.py"}, tool_call_id="tc_hr1")
+        is None
+    )
+    assert len(pkg._INFLIGHT_CALLS) == 1
+
+    # Unload clears active context, broker redaction context, and inflight map
+    for cb in list(ctx1.unload_callbacks):
+        cb()
+    assert pkg._get_ctx() is None
+    assert pkg.broker._BOUND_CTX is None
+    assert len(pkg._INFLIGHT_CALLS) == 0
+
+    # Re-register with a new PluginContext and different settings
+    ctx2 = FakePluginContext({"enforcement_mode": "approve", "default_ttl_s": 300})
+    pkg.register(ctx2)
+    try:
+        assert pkg._get_ctx() is ctx2
+        assert pkg.broker._BOUND_CTX is ctx2
+
+        # Previously granted lease still validates cleanly after hot-reload
+        ver = json.loads(ctx2.tools["lease_verify"]["handler"]({"lease_id": lease_id, "target": "src/a.py"}))
+        assert ver["ok"] is True
+        assert ver["verification"]["valid"] is True
+
+        # New context settings (approve mode + 300s default TTL) take effect immediately
+        directive = ctx2.hooks["pre_tool_call"][0](
+            tool_name="terminal", args={"command": "echo reload"}, tool_call_id="tc_hr2"
+        )
+        assert isinstance(directive, dict)
+        assert directive["action"] == "approve"
+        assert "/leases grant SHELL_EXEC 300" in directive["message"]
+    finally:
+        for cb in list(ctx2.unload_callbacks):
+            cb()
+
+
+def test_multi_profile_hermes_home_switching_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    profile_a = tmp_path / "profile-alpha"
+    profile_b = tmp_path / "profile-beta"
+    profile_a.mkdir()
+    profile_b.mkdir()
+
+    pkg = _load_plugin_pkg()
+    ctx = FakePluginContext({"enforcement_mode": "enforce"})
+    pkg.register(ctx)
+    try:
+        # Profile A grants a lease
+        monkeypatch.setenv("HERMES_HOME", str(profile_a))
+        lease_a = pkg.broker.issue_lease("FS_WRITE", 600, "alpha/*")
+        assert ctx.hooks["pre_tool_call"][0](tool_name="write_file", args={"path": "alpha/file.py"}) is None
+
+        # Switch live to Profile B — Profile A's lease & key must NOT leak across profiles
+        monkeypatch.setenv("HERMES_HOME", str(profile_b))
+        assert pkg.broker.verify_lease(lease_a["lease_id"])["reason"] == "not_found"
+        blk_b = ctx.hooks["pre_tool_call"][0](tool_name="write_file", args={"path": "alpha/file.py"})
+        assert isinstance(blk_b, dict) and blk_b["action"] == "block"
+
+        lease_b = pkg.broker.issue_lease("FS_WRITE", 600, "beta/*")
+        assert ctx.hooks["pre_tool_call"][0](tool_name="write_file", args={"path": "beta/file.py"}) is None
+
+        key_a = (profile_a / "plugin-data" / "capability-leases" / "signing.key").read_text(encoding="utf-8").strip()
+        key_b = (profile_b / "plugin-data" / "capability-leases" / "signing.key").read_text(encoding="utf-8").strip()
+        assert key_a != key_b
+
+        # Switch back to Profile A — Profile A's lease remains intact and Profile B's lease is unseen
+        monkeypatch.setenv("HERMES_HOME", str(profile_a))
+        assert pkg.broker.verify_lease(lease_a["lease_id"])["valid"] is True
+        assert pkg.broker.verify_lease(lease_b["lease_id"])["reason"] == "not_found"
+    finally:
+        for cb in list(ctx.unload_callbacks):
+            cb()
+
+
+def test_thread_concurrency_issue_verify_renew_audit_hooks(plugin_env):
+    pkg, ctx, hermes_home = plugin_env
+    ctx.settings["enforcement_mode"] = "enforce"
+    pre_hook = ctx.hooks["pre_tool_call"][0]
+    post_hook = ctx.hooks["post_tool_call"][0]
+    cmd = ctx.commands["leases"]["handler"]
+
+    errors: list[BaseException] = []
+    issued_ids: list[str] = []
+    ids_lock = threading.Lock()
+    barrier = threading.Barrier(8)
+
+    def _worker(worker_idx: int) -> None:
+        try:
+            barrier.wait(timeout=5.0)
+            for step in range(4):
+                scope = f"worker_{worker_idx}/*"
+                lease = pkg.broker.issue_lease("FS_WRITE", 300, scope, issued_by="operator")
+                lid = lease["lease_id"]
+                with ids_lock:
+                    issued_ids.append(lid)
+                ver = pkg.broker.verify_lease(lid, capability="FS_WRITE", target=f"worker_{worker_idx}/f{step}.py")
+                assert ver["valid"] is True
+                ren = pkg.broker.renew_lease(lid, 120, renewed_by="operator")
+                assert ren["renewed"] is True
+                call_id = f"tc_conc_{worker_idx}_{step}"
+                assert (
+                    pre_hook(
+                        tool_name="write_file",
+                        args={"path": f"worker_{worker_idx}/f{step}.py"},
+                        tool_call_id=call_id,
+                    )
+                    is None
+                )
+                post_hook(
+                    tool_name="write_file",
+                    args={"path": f"worker_{worker_idx}/f{step}.py"},
+                    result='{"ok": true}',
+                    tool_call_id=call_id,
+                    status="ok",
+                )
+                if step % 2 == 0:
+                    assert "Capability Leases" in cmd("audit 5")
+                    assert pkg.broker.list_leases(active_only=True, limit=50)["count"] >= 1
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30.0)
+        assert not t.is_alive()
+
+    assert errors == []
+    assert len(issued_ids) == 32
+    for lid in issued_ids:
+        ver = pkg.broker.verify_lease(lid)
+        assert ver["valid"] is True
+        assert ver["signature_valid"] is True
+
+    db_path = hermes_home / "plugin-data" / "capability-leases" / "leases.db"
+    with sqlite3.connect(str(db_path)) as conn:
+        assert conn.execute("PRAGMA integrity_check(1)").fetchone()[0] == "ok"
+
 
 

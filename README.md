@@ -1,11 +1,15 @@
 # Hermes Capability Leases
 
-Time-bounded HMAC-SHA256 capability leases, `pre_tool_call` / `post_tool_call` governance hooks, operator `/leases` slash controls, and an offline 8-check OWASP LLM & Agentic manifest auditor for [Hermes Agent](https://github.com/NousResearch/hermes-agent).
+![Capability Leases Hermes Plugin Banner](docs/banner.png)
+
+Time-bounded HMAC-SHA256 capability leases, `pre_tool_call` / `post_tool_call` governance hooks, operator `/leases` slash controls, fail-closed SQLite corrupt-DB auto-quarantine, and an offline 8-check OWASP LLM & Agentic manifest auditor (JSON + Hermes `plugin.yaml`) for [Hermes Agent](https://github.com/NousResearch/hermes-agent).
 
 - **Catalog name:** `capability-leases`
+- **Version:** `1.1.0`
 - **Toolset:** `capability_leases`
 - **Runtime dependencies:** None (Python 3.10+ standard library only)
 - **Plugin host isolation:** `host` (`host_ready: true`)
+- **Security policy:** [SECURITY.md](SECURITY.md) • **Release history:** [CHANGELOG.md](CHANGELOG.md)
 
 ---
 
@@ -55,7 +59,7 @@ Read-only lease inspection tools (`lease_verify`, `lease_list`, `lease_audit_owa
 | `lease_verify` | Constant-time HMAC-SHA256 verification of a `lease_id`, checking signature integrity, revocation, expiration, capability, and `fnmatch` scope glob match. |
 | `lease_revoke` | Immediately revoke a capability lease by `lease_id`. |
 | `lease_list` | List leases with live cryptographic integrity/TTL status plus a compact, redacted audit log summary. |
-| `lease_audit_owasp` | Run 8 deterministic offline OWASP LLM & Agentic checks on a plugin/MCP/agent spec (`0`-`100` score, `A`-`F` grade, findings, concrete fixes). |
+| `lease_audit_owasp` | Run 8 deterministic offline OWASP LLM & Agentic checks on a JSON spec (`spec` / `spec_json`) or Hermes `plugin.yaml` text (`spec_yaml`), returning a `0`-`100` score, `A`-`F` grade, extracted manifest inventory, findings, and concrete fixes. |
 
 ## Hooks
 
@@ -70,14 +74,20 @@ Read-only lease inspection tools (`lease_verify`, `lease_list`, `lease_audit_owa
 Human operators manage leases directly inside any Hermes session:
 
 ```text
-/leases                                  # List active leases and audit summary
-/leases list all                         # List active, expired, revoked, and tampered leases
-/leases grant FS_WRITE 900 src/*         # Grant a 15-minute FS_WRITE lease scoped to src/*
+/leases                                     # List active leases and audit summary
+/leases list all                            # List active, expired, revoked, and tampered leases
+/leases grant FS_WRITE 900 src/*            # Grant a 15-minute FS_WRITE lease scoped to src/*
 /leases grant NET_EGRESS 600 *.github.com
-/leases revoke lease_a1b2c3d4e5f60708    # Revoke immediately
-/leases mode                             # Display current enforcement_mode and settings
-/leases help                             # Command reference
+/leases renew lease_a1b2c3d4e5f60708 300    # Extend an active lease by 300s (re-signs HMAC, capped at 86400s)
+/leases revoke lease_a1b2c3d4e5f60708       # Revoke immediately
+/leases audit                               # Read-only display of recent audit entries (default 10, max 50)
+/leases audit 25                            # Show the 25 most recent audit entries (zero files created if DB absent)
+/leases mode                                # Display current enforcement_mode and settings
+/leases help                                # Command reference
 ```
+
+- **`/leases renew <lease_id> <extra_seconds>`**: Extends an active, non-revoked, non-expired, HMAC-valid lease by a positive `extra_seconds` bounded by `max_ttl_seconds` (`86400` s remaining TTL cap), recomputes and persists the HMAC-SHA256 signature, and records a `renewed` audit event. Rejects expired, revoked, tampered, unknown, non-positive, or over-cap renewals.
+- **`/leases audit [limit]`**: Read-only display of recent redacted ledger audit entries (`1`-`50`, default `10`). Does not create directories or SQLite files when run against a fresh `HERMES_HOME` where `leases.db` does not yet exist.
 
 ---
 
@@ -140,7 +150,9 @@ Response:
 }
 ```
 
-### 2. Offline OWASP LLM & Agentic Manifest Audit
+### 2. Offline OWASP LLM & Agentic Manifest Audit (JSON & `plugin.yaml`)
+
+`lease_audit_owasp` accepts either a JSON object/string (`spec` / `spec_json`) or raw Hermes `plugin.yaml` text (`spec_yaml`) parsed with a built-in stdlib YAML-subset parser (zero PyYAML dependency). For `plugin.yaml` inputs, it extracts plugin name, declared tools (`provides_tools` / `tools`), hooks (`provides_hooks` / `hooks`), commands (`provides_commands` / `commands`), network/filesystem/shell/delegation capabilities, `requires_env`, `pip_dependencies`, and `config_schema` keys & defaults before scoring.
 
 ```json
 {
@@ -156,6 +168,14 @@ Response:
     "scopes": ["docs/*"],
     "require_approval": true
   }
+}
+```
+
+Auditing a Hermes `plugin.yaml` directly:
+
+```json
+{
+  "spec_yaml": "name: example-plugin\nversion: \"1.0.0\"\nprovides_tools:\n  - read_file\nprovides_hooks:\n  - pre_tool_call\nrequires_env: []\nconfig_schema:\n  enforcement_mode:\n    type: str\n    default: approve\n"
 }
 ```
 
@@ -183,7 +203,7 @@ All tool handlers return structured JSON (`{"ok": true, ...}` or `{"ok": false, 
 | `invalid_ttl` | `ttl_s` is not an integer within `60`-`86400` seconds. |
 | `invalid_scope` | Scope string is empty, too long, or contains control characters. |
 | `lease_not_found` | `lease_revoke` could not locate the supplied `lease_id`. |
-| `invalid_spec` | `lease_audit_owasp` received invalid JSON or a non-mapping spec. |
+| `invalid_spec` | `lease_audit_owasp` received malformed JSON/YAML or a non-mapping spec. |
 | `internal_error` | Unexpected runtime failure (redacted). |
 
 ---
@@ -192,8 +212,9 @@ All tool handlers return structured JSON (`{"ok": true, ...}` or `{"ok": false, 
 
 - **Local filesystem storage only**: Durable plugin state lives exclusively under `<HERMES_HOME>/plugin-data/capability-leases/`:
   - `signing.key`: A per-profile local 256-bit random HMAC-SHA256 integrity key generated lazily on first lease issuance via `secrets.token_hex(32)` and created atomically with `os.open(..., O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)` (no world-readable creation window). It signs `[lease_id, capability, scope, issued_at, expires_at, issued_by]` strictly for local lease integrity verification and is **not** an external API credential.
-  - `leases.db`: SQLite WAL database created atomically with `0o600` permissions storing signed lease metadata (expired/revoked history pruned beyond 2,000 rows without evicting active leases) and compact, redacted audit telemetry (`audit_log` strictly capped at 5,000 rows, including lease `issued`, `issue_denied`, `revoked`, `leased`, `unleased`, `approve_required`, `blocked`, and `completed` events).
-- **Symlink defense & store self-protection**: Refuses symlinks on `plugin-data`, `plugin-data/capability-leases`, `signing.key`, `leases.db`, `leases.db-wal`, and `leases.db-shm` before reading or writing. In `approve` and `enforce` modes, `pre_tool_call` blocks direct filesystem tool access (`read_file`, `write_file`, `patch`, `search_files`, etc.) to `plugin-data/capability-leases/` and fails closed if lease verification errors.
+  - `leases.db`: SQLite WAL database created atomically with `0o600` permissions storing signed lease metadata (expired/revoked history pruned beyond 2,000 rows without evicting active leases) and compact, redacted audit telemetry (`audit_log` strictly capped at 5,000 rows, including lease `issued`, `issue_denied`, `renewed`, `revoked`, `db_quarantined`, `leased`, `unleased`, `approve_required`, `blocked`, and `completed` events).
+- **Fail-closed corrupt-DB auto-quarantine**: Every SQLite open runs `PRAGMA integrity_check(1)`, and corruption `sqlite3.DatabaseError` exceptions during use are intercepted. If `leases.db` (or its `-wal`/`-shm` sidecars) is corrupted (for example after sudden power loss or truncated writes), the connection is closed, affected files are renamed to `<name>.corrupt.<utc_timestamp>` at `0o600`, and a clean empty ledger is initialized with a `db_quarantined` audit record. Because the recovered ledger contains zero active leases, `approve` and `enforce` modes fail closed and deny gated tools until a human operator explicitly grants a fresh lease via `/leases grant`.
+- **Symlink defense & store self-protection**: Refuses symlinks on `plugin-data`, `plugin-data/capability-leases`, `signing.key`, `leases.db`, `leases.db-wal`, and `leases.db-shm` before reading, writing, or quarantining. Read-only queries (`/leases audit`, `lease_list`, `lease_verify`) never create directories or database files on a fresh `HERMES_HOME`. In `approve` and `enforce` modes, `pre_tool_call` blocks direct filesystem tool access (`read_file`, `write_file`, `patch`, `search_files`, etc.) to `plugin-data/capability-leases/` and fails closed if lease verification errors.
 - **Zero writes to plugin install directory**: All writes target `<HERMES_HOME>/plugin-data/capability-leases/` resolved dynamically via `get_hermes_home()` / `mkdir_under_hermes_home()` (with full `ImportError` fallback).
 - **Zero network access**: This plugin performs no outbound HTTP requests, telemetry uploads, or remote lookups.
 - **Zero external credential access**: Never reads `.env` files, `auth.json`, external credential stores, host keyrings, or unrelated secret files. All persisted previews, notes, audit evidence, and error messages are redacted through `ctx.redact_text(..., force=True)` (when bound), built-in token/JWT/query-secret regexes, and Linux/macOS/Windows home-path scrubbing.

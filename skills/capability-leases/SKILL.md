@@ -1,8 +1,8 @@
 ---
 name: capability-leases
 description: "Inspect time-bounded HMAC-SHA256 capability leases, guide operator grants, and run offline OWASP LLM & Agentic manifest security audits."
-version: "1.0.0"
-author: "1nc0gn30 (Zoth Studio)"
+version: "1.1.0"
+author: "Neal Frazier Tech (@1nc0gn30)"
 ---
 
 # Capability Leases Skill
@@ -27,9 +27,10 @@ Use the `capability_leases` toolset to inspect active capability leases, verify 
    - In `enforce` mode, unleased sensitive tool calls are blocked until a valid scoped lease is active.
    - When `allow_agent_issue` is `false` (the default), `lease_issue` returns `operator_required`. Do not attempt to bypass this gate; clearly ask the human operator to grant a narrow, time-bounded lease via:
      `/leases grant <CAPABILITY> <ttl_s> [scope]`
+   - Operators can also extend active leases via `/leases renew <lease_id> <extra_seconds>` and inspect recent audit telemetry via `/leases audit [limit]`.
 3. **Prefer narrow scopes and short TTLs**:
    - Recommend explicit path globs (for example `src/*`), domain globs (`*.github.com`), or narrow command prefixes rather than `*`. Note that path traversal (`..`), URL host spoofing, and unpermitted shell chaining (`&&`, `;`, `|`, `$(...)`) are rejected by scope matching.
    - Never attempt to read or edit `plugin-data/capability-leases/` (`signing.key` or `leases.db`) directly; always use `lease_list` and `lease_verify`.
    - Use `lease_revoke` immediately once a temporary elevated task finishes.
 4. **Audit manifests before adopting third-party specs**:
-   - Run `lease_audit_owasp` on declarative plugin, MCP server, or agent definitions to obtain a 0-100 score, A-F grade, and concrete remediations across 8 offline checks.
+   - Run `lease_audit_owasp` on declarative JSON specs or Hermes `plugin.yaml` text (`spec_yaml`) to obtain a 0-100 score, A-F grade, extracted manifest inventory, and concrete remediations across 8 offline checks.

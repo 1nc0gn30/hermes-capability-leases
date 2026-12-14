@@ -1,9 +1,9 @@
 name: capability-leases
-version: "1.0.0"
+version: "1.1.0"
 manifest_version: 2
 api_version: 1
 description: "Time-bounded HMAC-SHA256 capability leases, pre/post tool call governance hooks, and offline OWASP LLM & Agentic manifest auditing."
-author: "1nc0gn30 (Zoth Studio)"
+author: "Neal Frazier Tech (@1nc0gn30)"
 license: MIT
 homepage: "https://github.com/1nc0gn30/hermes-capability-leases"
 tags:

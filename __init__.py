@@ -14,10 +14,13 @@ import json
 import shlex
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
 from . import broker, schemas, tools
+
+__version__ = "1.1.0"
 
 _STATE_LOCK = threading.RLock()
 _ACTIVE_CTX: Any = None
@@ -321,11 +324,13 @@ def _format_help() -> str:
     caps = ", ".join(broker.CAPABILITIES)
     return (
         "Capability Leases — Operator Commands\n"
-        "  /leases [list [all]]                  List active leases (or all) & audit summary\n"
-        "  /leases grant <CAP> <ttl_s> [scope]   Grant a signed lease (TTL 60-86400s)\n"
-        "  /leases revoke <lease_id>             Immediately revoke a lease\n"
-        "  /leases mode                          Show current enforcement mode & settings\n"
-        "  /leases help                          Show this help message\n"
+        "  /leases [list [all]]                    List active leases (or all) & audit summary\n"
+        "  /leases grant <CAP> <ttl_s> [scope]     Grant a signed lease (TTL 60-86400s)\n"
+        "  /leases renew <lease_id> <extra_s>      Extend an active lease (capped at 86400s)\n"
+        "  /leases revoke <lease_id>               Immediately revoke a lease\n"
+        "  /leases audit [limit]                   Show recent audit log entries (1-50, default 10)\n"
+        "  /leases mode                            Show current enforcement mode & settings\n"
+        "  /leases help                            Show this help message\n"
         f"Capabilities: {caps}"
     )
 
@@ -412,6 +417,85 @@ def _handle_leases_command(raw_args: str = "", **kwargs: Any) -> str:
                 f"scope={lease['scope']} | ttl={lease['ttl_s']}s | expires_at={lease['expires_at']}"
             )
 
+        if sub == "renew":
+            if len(tokens) != 3:
+                return "Usage: /leases renew <lease_id> <extra_seconds>"
+            try:
+                extra_s = int(tokens[2])
+            except ValueError:
+                return (
+                    f"Invalid extra_seconds {tokens[2]!r}. Must be a positive integer "
+                    f"between 1 and {broker.MAX_TTL_SECONDS}."
+                )
+            try:
+                res = broker.renew_lease(
+                    tokens[1],
+                    extra_s,
+                    max_ttl_seconds=broker.MAX_TTL_SECONDS,
+                    renewed_by="operator",
+                    ctx=ctx,
+                )
+            except ValueError as exc:
+                return f"Renew failed: {broker.redact_text(str(exc), ctx=ctx)}"
+            if not res.get("found"):
+                return f"Lease not found: {broker.sanitize_preview(tokens[1], max_len=64, ctx=ctx)}"
+            if not res.get("renewed"):
+                reason = res.get("status") or res.get("reason") or "invalid"
+                return f"Cannot renew lease {res['lease_id']}: lease is {reason}."
+            return (
+                f"Renewed {res['lease_id']} | {res['capability']} | scope={res['scope']} | "
+                f"+{res['extra_seconds']}s | ttl_left={res['ttl_remaining_s']}s | "
+                f"expires_at={res['expires_at']}"
+            )
+
+        if sub == "audit":
+            if len(tokens) > 2:
+                return f"Usage: /leases audit [limit] (1-{broker.MAX_AUDIT_CMD_LIMIT})"
+            limit = broker.DEFAULT_AUDIT_CMD_LIMIT
+            if len(tokens) == 2:
+                try:
+                    limit = int(tokens[1])
+                except ValueError:
+                    return (
+                        f"Invalid limit {tokens[1]!r}. Must be an integer between "
+                        f"1 and {broker.MAX_AUDIT_CMD_LIMIT}."
+                    )
+                if limit < 1 or limit > broker.MAX_AUDIT_CMD_LIMIT:
+                    return (
+                        f"Invalid limit {limit}. Must be an integer between "
+                        f"1 and {broker.MAX_AUDIT_CMD_LIMIT}."
+                    )
+            audit_data = broker.get_audit_log(limit=limit)
+            events = audit_data["events"]
+            total_events = audit_data["total_events"]
+            counts = audit_data["counts_by_verdict"]
+            header = f"Capability Leases — Audit Log (showing {len(events)}/{total_events})"
+            if counts:
+                verdict_summary = ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+                header = f"{header} | {verdict_summary}"
+            lines = [header]
+            if not events:
+                lines.append("  (no audit entries recorded)")
+            else:
+                for ev in events:
+                    ts_iso = datetime.fromtimestamp(ev["ts"], tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    lease_disp = ev["lease_id"] or "-"
+                    parts = [
+                        f"  - {ts_iso}",
+                        str(ev["verdict"]),
+                        str(ev["capability"]),
+                        f"tool={ev['tool_name']}",
+                        f"target={ev['target_preview'] or '*'}",
+                        f"lease={lease_disp}",
+                        f"mode={ev['mode']}",
+                    ]
+                    if ev["duration_ms"] is not None:
+                        parts.append(f"dur={ev['duration_ms']}ms")
+                    if ev["status"]:
+                        parts.append(f"status={ev['status']}")
+                    lines.append(" | ".join(parts))
+            return "\n".join(lines)
+
         if sub == "revoke":
             if len(tokens) < 2:
                 return "Usage: /leases revoke <lease_id>"
@@ -490,8 +574,11 @@ def register(ctx: Any) -> None:
         register_cmd(
             "leases",
             _handle_leases_command,
-            description="Inspect, grant, or revoke time-bounded HMAC-SHA256 capability leases.",
-            args_hint="[list | grant <CAP> <ttl_s> [scope] | revoke <id> | mode | help]",
+            description="Inspect, grant, renew, revoke, or audit time-bounded HMAC-SHA256 capability leases.",
+            args_hint=(
+                "[list | grant <CAP> <ttl_s> [scope] | renew <id> <extra_s> | "
+                "revoke <id> | audit [limit] | mode | help]"
+            ),
         )
 
     register_skill = getattr(ctx, "register_skill", None)

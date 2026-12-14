@@ -258,11 +258,16 @@ def make_lease_audit_owasp_handler(ctx_getter):
 
             raw_spec = args.get("spec")
             if raw_spec is None:
+                raw_spec = args.get("spec_yaml")
+            if raw_spec is None:
                 raw_spec = args.get("spec_json")
             if raw_spec is None:
                 return _err(
                     "invalid_args",
-                    "Provide a declarative manifest via 'spec' (object) or 'spec_json' (JSON string).",
+                    (
+                        "Provide a declarative manifest via 'spec' (object), 'spec_json' (JSON string), "
+                        "or 'spec_yaml' (Hermes plugin.yaml text)."
+                    ),
                     ctx=ctx,
                 )
 

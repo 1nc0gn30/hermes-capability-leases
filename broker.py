@@ -24,11 +24,15 @@ import sqlite3
 import stat
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, TypeVar
 from urllib.parse import urlsplit
 
 PLUGIN_NAME = "capability-leases"
+PLUGIN_VERSION = "1.1.0"
+
+_T = TypeVar("_T")
 
 CAPABILITIES: tuple[str, ...] = (
     "FS_READ",
@@ -45,7 +49,10 @@ SENSITIVE_CAPABILITIES: frozenset[str] = frozenset(
 VALID_MODES: tuple[str, ...] = ("audit", "approve", "enforce")
 MIN_TTL_S = 60
 MAX_TTL_S = 86400
+MAX_TTL_SECONDS = MAX_TTL_S
 DEFAULT_TTL_S = 900
+DEFAULT_AUDIT_CMD_LIMIT = 10
+MAX_AUDIT_CMD_LIMIT = 50
 MAX_AUDIT_ROWS = 5000
 MAX_LEASE_ROWS = 2000
 MAX_LEASE_ID_LEN = 64
@@ -55,6 +62,7 @@ MAX_PREVIEW_LEN = 160
 MAX_TARGET_MATCH_LEN = 4096
 MAX_SPEC_JSON_CHARS = 256_000
 MAX_SPEC_DEPTH = 24
+MAX_YAML_LINES = 5000
 MAX_SIGNING_KEY_BYTES = 512
 
 # Read-only lease inspection tools are always exempt so neither the operator nor
@@ -444,11 +452,120 @@ def _load_or_create_signing_key(
             raise
 
 
-def _validate_db_files(db_path: Path) -> None:
-    """Refuse symlinks on leases.db and SQLite WAL/SHM sidecars; create leases.db atomically at 0o600."""
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS leases (
+    lease_id TEXT PRIMARY KEY,
+    capability TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    issued_by TEXT NOT NULL,
+    issued_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    revoked_at INTEGER,
+    hmac_sig TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_leases_cap_exp
+    ON leases (capability, expires_at);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts INTEGER NOT NULL,
+    tool_name TEXT NOT NULL,
+    capability TEXT NOT NULL,
+    target_preview TEXT NOT NULL,
+    lease_id TEXT,
+    verdict TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    duration_ms INTEGER,
+    status TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_audit_log_ts
+    ON audit_log (ts DESC);
+"""
+
+
+class _CorruptDBError(sqlite3.DatabaseError):
+    """Internal marker raised when SQLite integrity checks report corruption."""
+
+
+def _check_db_symlinks(db_path: Path) -> None:
+    """Refuse symlinks on leases.db and SQLite WAL/SHM sidecars without creating files."""
     for suffix, label in (("", "leases.db"), ("-wal", "leases.db-wal"), ("-shm", "leases.db-shm")):
         cand = Path(f"{db_path}{suffix}") if suffix else db_path
         _refuse_symlink(cand, label)
+
+
+def _is_corruption_error(exc: BaseException) -> bool:
+    """Return True if *exc* indicates SQLite database or WAL file corruption."""
+    if isinstance(exc, _CorruptDBError):
+        return True
+    if not isinstance(exc, sqlite3.DatabaseError):
+        return False
+    err_code = getattr(exc, "sqlite_errorcode", None)
+    if err_code in {11, 26}:  # SQLITE_CORRUPT, SQLITE_NOTADB
+        return True
+    err_name = str(getattr(exc, "sqlite_errorname", "") or "").upper()
+    if "CORRUPT" in err_name or "NOTADB" in err_name:
+        return True
+    msg = str(exc).lower()
+    if any(tok in msg for tok in ("locked", "busy", "readonly", "permission", "disk full")):
+        return False
+    if type(exc) is sqlite3.DatabaseError:
+        return True
+    return any(
+        tok in msg
+        for tok in (
+            "not a database",
+            "malformed",
+            "corrupt",
+            "disk image",
+            "file is encrypted",
+            "damaged",
+            "invalid page",
+        )
+    )
+
+
+def _tighten_file_mode_0600(path: Path) -> None:
+    """Best-effort 0o600 permission tightening without following symlinks."""
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), os.O_RDONLY | o_nofollow)
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _quarantine_corrupt_db(db_path: Path) -> list[Path]:
+    """Rename corrupt leases.db (plus optional -wal/-shm) to ``<name>.corrupt.<utc_timestamp>``."""
+    _check_db_symlinks(db_path)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    if os.path.lexists(db_path.with_name(f"{db_path.name}.corrupt.{stamp}")):
+        stamp = f"{stamp}_{secrets.token_hex(3)}"
+
+    quarantined: list[Path] = []
+    for suffix, label in (("", "leases.db"), ("-wal", "leases.db-wal"), ("-shm", "leases.db-shm")):
+        src = Path(f"{db_path}{suffix}") if suffix else db_path
+        if not os.path.lexists(src):
+            continue
+        _refuse_symlink(src, label)
+        st = os.lstat(src)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(f"Refusing non-regular file for {label}")
+        dst = src.with_name(f"{src.name}.corrupt.{stamp}")
+        os.replace(str(src), str(dst))
+        _tighten_file_mode_0600(dst)
+        quarantined.append(dst)
+    return quarantined
+
+
+def _validate_db_files(db_path: Path) -> None:
+    """Refuse symlinks on leases.db and SQLite WAL/SHM sidecars; create leases.db atomically at 0o600."""
+    _check_db_symlinks(db_path)
 
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     if os.path.lexists(db_path):
@@ -456,15 +573,7 @@ def _validate_db_files(db_path: Path) -> None:
         if not stat.S_ISREG(st.st_mode):
             raise PermissionError("Refusing non-regular file for leases.db")
         if stat.S_IMODE(st.st_mode) != 0o600:
-            try:
-                fd = os.open(str(db_path), os.O_RDONLY | o_nofollow)
-                try:
-                    if hasattr(os, "fchmod"):
-                        os.fchmod(fd, 0o600)
-                finally:
-                    os.close(fd)
-            except OSError:
-                pass
+            _tighten_file_mode_0600(db_path)
         return
 
     try:
@@ -487,54 +596,125 @@ def _validate_db_files(db_path: Path) -> None:
         raise
 
 
-def _connect(data_dir: Path | None = None) -> sqlite3.Connection:
-    """Validate storage paths, open SQLite WAL store, and ensure tables exist."""
-    db_path = get_db_path(data_dir)
+def _check_integrity_conn(conn: sqlite3.Connection) -> None:
+    """Run ``PRAGMA integrity_check(1)`` and raise ``_CorruptDBError`` if not ok."""
+    row = conn.execute("PRAGMA integrity_check(1)").fetchone()
+    if row is None or str(row[0]).strip().lower() != "ok":
+        detail = str(row[0]) if row is not None else "empty integrity_check result"
+        raise _CorruptDBError(f"SQLite integrity check failed: {detail}")
+
+
+_SQLITE_MAGIC_HEADER = b"SQLite format 3\x00"
+
+
+def _verify_sqlite_header_nofollow(db_path: Path) -> None:
+    """Reject non-empty files lacking the SQLite 3 magic header before SQLite touches sidecars."""
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(db_path), os.O_RDONLY | o_nofollow)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise PermissionError("Refusing symlink for leases.db") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError("Refusing non-regular file for leases.db")
+        if st.st_size == 0:
+            return
+        header = os.read(fd, len(_SQLITE_MAGIC_HEADER))
+        if header != _SQLITE_MAGIC_HEADER:
+            raise _CorruptDBError("leases.db has invalid SQLite magic header")
+    finally:
+        os.close(fd)
+
+
+def _open_and_init_db_once(db_path: Path) -> sqlite3.Connection:
+    """Validate DB files, open SQLite, verify ``PRAGMA integrity_check(1)``, and initialize schema."""
     _validate_db_files(db_path)
+    _verify_sqlite_header_nofollow(db_path)
     conn = sqlite3.connect(str(db_path), timeout=5.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     try:
-        conn.execute("PRAGMA journal_mode=WAL")
-    except sqlite3.Error:
-        pass
-    try:
         conn.execute("PRAGMA busy_timeout=5000")
-        conn.execute("PRAGMA synchronous=NORMAL")
-    except sqlite3.Error:
-        pass
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS leases (
-            lease_id TEXT PRIMARY KEY,
-            capability TEXT NOT NULL,
-            scope TEXT NOT NULL,
-            issued_by TEXT NOT NULL,
-            issued_at INTEGER NOT NULL,
-            expires_at INTEGER NOT NULL,
-            revoked_at INTEGER,
-            hmac_sig TEXT NOT NULL,
-            note TEXT NOT NULL DEFAULT ''
-        );
-        CREATE INDEX IF NOT EXISTS idx_leases_cap_exp
-            ON leases (capability, expires_at);
+        _check_integrity_conn(conn)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.Error as exc:
+            if _is_corruption_error(exc):
+                raise
+        try:
+            conn.execute("PRAGMA synchronous=NORMAL")
+        except sqlite3.Error as exc:
+            if _is_corruption_error(exc):
+                raise
+        conn.executescript(_SCHEMA_SQL)
+        return conn
+    except Exception:
+        with contextlib.suppress(Exception):
+            conn.close()
+        raise
 
-        CREATE TABLE IF NOT EXISTS audit_log (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            ts INTEGER NOT NULL,
-            tool_name TEXT NOT NULL,
-            capability TEXT NOT NULL,
-            target_preview TEXT NOT NULL,
-            lease_id TEXT,
-            verdict TEXT NOT NULL,
-            mode TEXT NOT NULL,
-            duration_ms INTEGER,
-            status TEXT
-        );
-        CREATE INDEX IF NOT EXISTS idx_audit_log_ts
-            ON audit_log (ts DESC);
-        """
-    )
-    return conn
+
+def _initialize_clean_after_quarantine(db_path: Path, quarantined: list[Path]) -> sqlite3.Connection:
+    """Re-initialize a clean empty SQLite ledger after quarantining a corrupt file."""
+    conn = _open_and_init_db_once(db_path)
+    try:
+        target_name = quarantined[0].name if quarantined else db_path.name
+        _insert_audit_event_conn(
+            conn,
+            ts=int(time.time()),
+            tool_name="capability-leases",
+            capability="SYSTEM",
+            target=target_name,
+            lease_id=None,
+            verdict="db_quarantined",
+            mode="audit",
+            status="fail_closed_reset",
+        )
+        conn.commit()
+        return conn
+    except Exception:
+        with contextlib.suppress(Exception):
+            conn.close()
+        raise
+
+
+def _connect(data_dir: Path | None = None) -> sqlite3.Connection:
+    """Validate storage paths, open SQLite WAL store with integrity check, and auto-quarantine if corrupt."""
+    db_path = get_db_path(data_dir)
+    try:
+        return _open_and_init_db_once(db_path)
+    except sqlite3.DatabaseError as exc:
+        if not _is_corruption_error(exc):
+            raise
+        quarantined = _quarantine_corrupt_db(db_path)
+        return _initialize_clean_after_quarantine(db_path, quarantined)
+
+
+def _run_db_op(data_dir: Path | None, op: Callable[[sqlite3.Connection], _T]) -> _T:
+    """Execute *op* under ``_LOCK`` with automatic corrupt-DB quarantine and fail-closed empty reset."""
+    with _LOCK:
+        conn: sqlite3.Connection | None = _connect(data_dir)
+        try:
+            try:
+                return op(conn)
+            except sqlite3.DatabaseError as exc:
+                if not _is_corruption_error(exc):
+                    raise
+                with contextlib.suppress(Exception):
+                    conn.close()
+                conn = None
+                db_path = get_db_path(data_dir)
+                quarantined = _quarantine_corrupt_db(db_path)
+                conn = _initialize_clean_after_quarantine(db_path, quarantined)
+                return op(conn)
+        finally:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
 
 
 def canonical_payload(
@@ -884,31 +1064,32 @@ def issue_lease(
         raise RuntimeError("Failed to initialize local HMAC signing key")
     sig = compute_hmac(key, lease_id, cap, valid_scope, issued_at, expires_at, issued_by=clean_issuer)
 
-    with _LOCK:
-        with contextlib.closing(_connect(data_dir)) as conn:
-            conn.execute(
-                """
-                INSERT INTO leases (
-                    lease_id, capability, scope, issued_by,
-                    issued_at, expires_at, revoked_at, hmac_sig, note
-                ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)
-                """,
-                (lease_id, cap, valid_scope, clean_issuer, issued_at, expires_at, sig, clean_note),
-            )
-            _insert_audit_event_conn(
-                conn,
-                ts=issued_at,
-                tool_name="lease_issue" if clean_issuer == "agent" else "/leases grant",
-                capability=cap,
-                target=valid_scope,
-                lease_id=lease_id,
-                verdict="issued",
-                mode="audit",
-                status=clean_issuer,
-                ctx=ctx,
-            )
-            _prune_old_inactive_leases_conn(conn, issued_at)
-            conn.commit()
+    def _op(conn: sqlite3.Connection) -> None:
+        conn.execute(
+            """
+            INSERT INTO leases (
+                lease_id, capability, scope, issued_by,
+                issued_at, expires_at, revoked_at, hmac_sig, note
+            ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)
+            """,
+            (lease_id, cap, valid_scope, clean_issuer, issued_at, expires_at, sig, clean_note),
+        )
+        _insert_audit_event_conn(
+            conn,
+            ts=issued_at,
+            tool_name="lease_issue" if clean_issuer == "agent" else "/leases grant",
+            capability=cap,
+            target=valid_scope,
+            lease_id=lease_id,
+            verdict="issued",
+            mode="audit",
+            status=clean_issuer,
+            ctx=ctx,
+        )
+        _prune_old_inactive_leases_conn(conn, issued_at)
+        conn.commit()
+
+    _run_db_op(data_dir, _op)
 
     return {
         "lease_id": lease_id,
@@ -996,6 +1177,16 @@ def _evaluate_lease_row(
     return {**base, "valid": True, "signature_valid": True, "status": "active", "reason": "ok"}
 
 
+def _existing_db_path_readonly(data_dir: Path | None = None) -> Path | None:
+    """Validate symlinks without creating directories; return db_path if it exists, else None."""
+    resolved_dir = _resolve_data_dir(data_dir, create=False)
+    db_path = resolved_dir / "leases.db"
+    _check_db_symlinks(db_path)
+    if not os.path.lexists(db_path):
+        return None
+    return db_path
+
+
 def verify_lease(
     lease_id: str,
     capability: str | None = None,
@@ -1016,12 +1207,21 @@ def verify_lease(
         }
     current_ts = int(time.time() if now is None else now)
 
-    with _LOCK:
-        with contextlib.closing(_connect(data_dir)) as conn:
-            row = conn.execute(
-                "SELECT * FROM leases WHERE lease_id = ?",
-                (clean_id,),
-            ).fetchone()
+    if _existing_db_path_readonly(data_dir) is None:
+        return {
+            "valid": False,
+            "signature_valid": False,
+            "lease_id": clean_id,
+            "reason": "not_found",
+        }
+
+    row = _run_db_op(
+        data_dir,
+        lambda conn: conn.execute(
+            "SELECT * FROM leases WHERE lease_id = ?",
+            (clean_id,),
+        ).fetchone(),
+    )
 
     if row is None:
         return {
@@ -1048,51 +1248,175 @@ def revoke_lease(
     current_ts = int(time.time() if now is None else now)
     clean_actor = sanitize_preview(revoked_by or "operator", max_len=64, ctx=ctx) or "operator"
 
-    with _LOCK:
-        with contextlib.closing(_connect(data_dir)) as conn:
-            row = conn.execute(
-                "SELECT lease_id, capability, scope, revoked_at FROM leases WHERE lease_id = ?",
-                (clean_id,),
-            ).fetchone()
-            if row is None:
-                return {"found": False, "revoked": False, "lease_id": clean_id}
-            if row["revoked_at"] is not None:
-                return {
-                    "found": True,
-                    "revoked": True,
-                    "already_revoked": True,
-                    "lease_id": clean_id,
-                    "capability": str(row["capability"]),
-                    "scope": str(row["scope"]),
-                    "revoked_at": int(row["revoked_at"]),
-                }
-            conn.execute(
-                "UPDATE leases SET revoked_at = ? WHERE lease_id = ?",
-                (current_ts, clean_id),
-            )
-            _insert_audit_event_conn(
-                conn,
-                ts=current_ts,
-                tool_name="lease_revoke" if clean_actor == "agent" else "/leases revoke",
-                capability=str(row["capability"]),
-                target=str(row["scope"]),
-                lease_id=clean_id,
-                verdict="revoked",
-                mode="audit",
-                status=clean_actor,
-                ctx=ctx,
-            )
-            conn.commit()
+    if _existing_db_path_readonly(data_dir) is None:
+        return {"found": False, "revoked": False, "lease_id": clean_id}
 
-    return {
-        "found": True,
-        "revoked": True,
-        "already_revoked": False,
-        "lease_id": clean_id,
-        "capability": str(row["capability"]),
-        "scope": str(row["scope"]),
-        "revoked_at": current_ts,
-    }
+    def _op(conn: sqlite3.Connection) -> dict[str, Any]:
+        row = conn.execute(
+            "SELECT lease_id, capability, scope, revoked_at FROM leases WHERE lease_id = ?",
+            (clean_id,),
+        ).fetchone()
+        if row is None:
+            return {"found": False, "revoked": False, "lease_id": clean_id}
+        if row["revoked_at"] is not None:
+            return {
+                "found": True,
+                "revoked": True,
+                "already_revoked": True,
+                "lease_id": clean_id,
+                "capability": str(row["capability"]),
+                "scope": str(row["scope"]),
+                "revoked_at": int(row["revoked_at"]),
+            }
+        conn.execute(
+            "UPDATE leases SET revoked_at = ? WHERE lease_id = ?",
+            (current_ts, clean_id),
+        )
+        _insert_audit_event_conn(
+            conn,
+            ts=current_ts,
+            tool_name="lease_revoke" if clean_actor == "agent" else "/leases revoke",
+            capability=str(row["capability"]),
+            target=str(row["scope"]),
+            lease_id=clean_id,
+            verdict="revoked",
+            mode="audit",
+            status=clean_actor,
+            ctx=ctx,
+        )
+        conn.commit()
+        return {
+            "found": True,
+            "revoked": True,
+            "already_revoked": False,
+            "lease_id": clean_id,
+            "capability": str(row["capability"]),
+            "scope": str(row["scope"]),
+            "revoked_at": current_ts,
+        }
+
+    return _run_db_op(data_dir, _op)
+
+
+def renew_lease(
+    lease_id: str,
+    extra_seconds: int,
+    *,
+    max_ttl_seconds: int = MAX_TTL_SECONDS,
+    renewed_by: str = "operator",
+    now: int | None = None,
+    ctx: Any = None,
+    data_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Extend an active, non-revoked, non-expired, HMAC-valid lease by *extra_seconds*.
+
+    Recomputes and persists the HMAC-SHA256 signature over the updated ``expires_at``
+    and records a ``renewed`` audit entry. Rejects expired, revoked, tampered, unknown,
+    non-positive, or over-cap renewals cleanly.
+    """
+    clean_id = validate_lease_id(lease_id)
+    if (
+        isinstance(max_ttl_seconds, bool)
+        or not isinstance(max_ttl_seconds, int)
+        or max_ttl_seconds < 1
+        or max_ttl_seconds > MAX_TTL_SECONDS
+    ):
+        raise ValueError(f"max_ttl_seconds must be an integer between 1 and {MAX_TTL_SECONDS}")
+    if isinstance(extra_seconds, bool) or not isinstance(extra_seconds, int):
+        raise ValueError(f"extra_seconds must be a positive integer between 1 and {max_ttl_seconds}")
+    if extra_seconds < 1:
+        raise ValueError(f"extra_seconds must be positive (got {extra_seconds})")
+    if extra_seconds > max_ttl_seconds:
+        raise ValueError(
+            f"extra_seconds ({extra_seconds}s) exceeds max_ttl_seconds ({max_ttl_seconds}s)"
+        )
+
+    current_ts = int(time.time() if now is None else now)
+    clean_actor = sanitize_preview(renewed_by or "operator", max_len=64, ctx=ctx) or "operator"
+
+    if _existing_db_path_readonly(data_dir) is None:
+        return {"found": False, "renewed": False, "lease_id": clean_id, "reason": "not_found"}
+
+    key = _load_or_create_signing_key(create=False, data_dir=data_dir)
+
+    def _op(conn: sqlite3.Connection) -> dict[str, Any]:
+        row = conn.execute(
+            "SELECT * FROM leases WHERE lease_id = ?",
+            (clean_id,),
+        ).fetchone()
+        if row is None:
+            return {"found": False, "renewed": False, "lease_id": clean_id, "reason": "not_found"}
+
+        evaluated = _evaluate_lease_row(row, key, now=current_ts)
+        if not evaluated["signature_valid"] or evaluated["status"] != "active":
+            return {
+                "found": True,
+                "renewed": False,
+                "lease_id": clean_id,
+                "capability": evaluated["capability"],
+                "scope": evaluated["scope"],
+                "status": evaluated["status"],
+                "reason": evaluated["reason"],
+            }
+
+        assert key is not None  # guaranteed when evaluated["signature_valid"] is True
+        old_expires_at = int(row["expires_at"])
+        new_expires_at = old_expires_at + extra_seconds
+        new_remaining_s = new_expires_at - current_ts
+        if new_remaining_s > max_ttl_seconds:
+            raise ValueError(
+                f"Renewal would extend remaining TTL to {new_remaining_s}s, "
+                f"exceeding max_ttl_seconds ({max_ttl_seconds}s)"
+            )
+
+        row_cap = str(row["capability"])
+        row_scope = str(row["scope"])
+        issued_by = str(row["issued_by"])
+        issued_at = int(row["issued_at"])
+        new_sig = compute_hmac(
+            key,
+            clean_id,
+            row_cap,
+            row_scope,
+            issued_at,
+            new_expires_at,
+            issued_by=issued_by,
+        )
+
+        conn.execute(
+            "UPDATE leases SET expires_at = ?, hmac_sig = ? WHERE lease_id = ? AND revoked_at IS NULL",
+            (new_expires_at, new_sig, clean_id),
+        )
+        _insert_audit_event_conn(
+            conn,
+            ts=current_ts,
+            tool_name="/leases renew" if clean_actor == "operator" else "lease_renew",
+            capability=row_cap,
+            target=row_scope,
+            lease_id=clean_id,
+            verdict="renewed",
+            mode="audit",
+            status=f"+{extra_seconds}s:{clean_actor}",
+            ctx=ctx,
+        )
+        conn.commit()
+        return {
+            "found": True,
+            "renewed": True,
+            "lease_id": clean_id,
+            "capability": row_cap,
+            "scope": row_scope,
+            "issued_by": issued_by,
+            "issued_at": issued_at,
+            "previous_expires_at": old_expires_at,
+            "expires_at": new_expires_at,
+            "extra_seconds": extra_seconds,
+            "ttl_remaining_s": max(0, new_expires_at - current_ts),
+            "hmac_sig": new_sig,
+            "status": "active",
+        }
+
+    return _run_db_op(data_dir, _op)
 
 
 def find_matching_lease(
@@ -1117,27 +1441,35 @@ def find_matching_lease_for_targets(
     """Verify every target in *targets* is covered by an HMAC-valid active lease.
 
     Returns ``(matched_lease, None)`` when all targets are authorized, or
-    ``(None, first_unleased_target)`` otherwise.
+    ``(None, first_unleased_target)`` otherwise. If ``leases.db`` exists and is
+    corrupt, it is auto-quarantined and re-initialized empty (fail-closed).
     """
     norm_cap = normalize_capability(capability)
     if norm_cap is None:
         return None, targets[0] if targets else None
     effective_targets = [t for t in targets if isinstance(t, str)] or ["*"]
     current_ts = int(time.time() if now is None else now)
+
+    db_path = _existing_db_path_readonly(data_dir)
     key = _load_or_create_signing_key(create=False, data_dir=data_dir)
+    if db_path is None:
+        return None, effective_targets[0]
     if key is None:
+        # Still inspect an existing leases.db so corruption is quarantined fail-closed.
+        _run_db_op(data_dir, lambda _conn: None)
         return None, effective_targets[0]
 
-    with _LOCK:
-        with contextlib.closing(_connect(data_dir)) as conn:
-            rows = conn.execute(
-                """
-                SELECT * FROM leases
-                WHERE capability = ? AND revoked_at IS NULL AND expires_at > ?
-                ORDER BY expires_at DESC
-                """,
-                (norm_cap, current_ts),
-            ).fetchall()
+    rows = _run_db_op(
+        data_dir,
+        lambda conn: conn.execute(
+            """
+            SELECT * FROM leases
+            WHERE capability = ? AND revoked_at IS NULL AND expires_at > ?
+            ORDER BY expires_at DESC
+            """,
+            (norm_cap, current_ts),
+        ).fetchall(),
+    )
 
     first_match: dict[str, Any] | None = None
     for target in effective_targets:
@@ -1173,34 +1505,50 @@ def list_leases(
 
     safe_limit = max(1, min(int(limit), 200))
     safe_audit_limit = max(0, min(int(audit_limit), 100))
+
+    if _existing_db_path_readonly(data_dir) is None:
+        return {
+            "leases": [],
+            "count": 0,
+            "total_stored": 0,
+            "status_counts": {"active": 0, "expired": 0, "revoked": 0, "tampered": 0, "unverifiable": 0},
+            "audit_summary": {
+                "counts_by_verdict": {},
+                "total_events": 0,
+                "recent": [],
+            },
+        }
+
     key = _load_or_create_signing_key(create=False, data_dir=data_dir)
 
-    with _LOCK:
-        with contextlib.closing(_connect(data_dir)) as conn:
-            if norm_cap:
-                rows = conn.execute(
-                    "SELECT * FROM leases WHERE capability = ? ORDER BY issued_at DESC",
-                    (norm_cap,),
-                ).fetchall()
-            else:
-                rows = conn.execute("SELECT * FROM leases ORDER BY issued_at DESC").fetchall()
-
-            verdict_rows = conn.execute(
-                "SELECT verdict, COUNT(*) AS cnt FROM audit_log GROUP BY verdict"
+    def _op(conn: sqlite3.Connection) -> tuple[list[sqlite3.Row], list[sqlite3.Row], list[sqlite3.Row]]:
+        if norm_cap:
+            lease_rows = conn.execute(
+                "SELECT * FROM leases WHERE capability = ? ORDER BY issued_at DESC",
+                (norm_cap,),
             ).fetchall()
-            recent_rows = (
-                conn.execute(
-                    """
-                    SELECT ts, tool_name, capability, target_preview, lease_id, verdict, mode, duration_ms, status
-                    FROM audit_log
-                    ORDER BY id DESC
-                    LIMIT ?
-                    """,
-                    (safe_audit_limit,),
-                ).fetchall()
-                if safe_audit_limit > 0
-                else []
-            )
+        else:
+            lease_rows = conn.execute("SELECT * FROM leases ORDER BY issued_at DESC").fetchall()
+
+        verdict_rows = conn.execute(
+            "SELECT verdict, COUNT(*) AS cnt FROM audit_log GROUP BY verdict"
+        ).fetchall()
+        recent_rows = (
+            conn.execute(
+                """
+                SELECT ts, tool_name, capability, target_preview, lease_id, verdict, mode, duration_ms, status
+                FROM audit_log
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (safe_audit_limit,),
+            ).fetchall()
+            if safe_audit_limit > 0
+            else []
+        )
+        return lease_rows, verdict_rows, recent_rows
+
+    rows, verdict_rows, recent_rows = _run_db_op(data_dir, _op)
 
     leases: list[dict[str, Any]] = []
     status_counts = {"active": 0, "expired": 0, "revoked": 0, "tampered": 0, "unverifiable": 0}
@@ -1242,6 +1590,65 @@ def list_leases(
     }
 
 
+def get_audit_log(
+    *,
+    limit: int = DEFAULT_AUDIT_CMD_LIMIT,
+    data_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Read-only retrieval of recent redacted audit entries.
+
+    Never creates directories or SQLite files when the lease ledger does not exist yet.
+    """
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 100:
+        raise ValueError("limit must be an integer between 1 and 100")
+
+    if _existing_db_path_readonly(data_dir) is None:
+        return {
+            "ledger_exists": False,
+            "counts_by_verdict": {},
+            "total_events": 0,
+            "events": [],
+        }
+
+    def _op(conn: sqlite3.Connection) -> tuple[list[sqlite3.Row], list[sqlite3.Row]]:
+        verdict_rows = conn.execute(
+            "SELECT verdict, COUNT(*) AS cnt FROM audit_log GROUP BY verdict"
+        ).fetchall()
+        recent_rows = conn.execute(
+            """
+            SELECT ts, tool_name, capability, target_preview, lease_id, verdict, mode, duration_ms, status
+            FROM audit_log
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return verdict_rows, recent_rows
+
+    verdict_rows, recent_rows = _run_db_op(data_dir, _op)
+    audit_counts = {str(r["verdict"]): int(r["cnt"]) for r in verdict_rows}
+    events = [
+        {
+            "ts": int(r["ts"]),
+            "tool_name": str(r["tool_name"]),
+            "capability": str(r["capability"]),
+            "target_preview": str(r["target_preview"]),
+            "lease_id": r["lease_id"],
+            "verdict": str(r["verdict"]),
+            "mode": str(r["mode"]),
+            "duration_ms": r["duration_ms"],
+            "status": r["status"],
+        }
+        for r in recent_rows
+    ]
+    return {
+        "ledger_exists": True,
+        "counts_by_verdict": audit_counts,
+        "total_events": sum(audit_counts.values()),
+        "events": events,
+    }
+
+
 def record_audit_event(
     *,
     tool_name: str,
@@ -1258,22 +1665,24 @@ def record_audit_event(
 ) -> None:
     """Append a compact, redacted event row to ``audit_log`` (capped at ``MAX_AUDIT_ROWS``)."""
     ts = int(time.time() if now is None else now)
-    with _LOCK:
-        with contextlib.closing(_connect(data_dir)) as conn:
-            _insert_audit_event_conn(
-                conn,
-                ts=ts,
-                tool_name=tool_name,
-                capability=capability,
-                target=target,
-                lease_id=lease_id,
-                verdict=verdict,
-                mode=mode,
-                duration_ms=duration_ms,
-                status=status,
-                ctx=ctx,
-            )
-            conn.commit()
+
+    def _op(conn: sqlite3.Connection) -> None:
+        _insert_audit_event_conn(
+            conn,
+            ts=ts,
+            tool_name=tool_name,
+            capability=capability,
+            target=target,
+            lease_id=lease_id,
+            verdict=verdict,
+            mode=mode,
+            duration_ms=duration_ms,
+            status=status,
+            ctx=ctx,
+        )
+        conn.commit()
+
+    _run_db_op(data_dir, _op)
 
 
 def _extract_all_strs(args: dict[str, Any], keys: tuple[str, ...]) -> list[str]:
@@ -1577,25 +1986,520 @@ def _add_finding(
     )
 
 
+_YAML_INT_RE = re.compile(r"^[+-]?[0-9]+$")
+_YAML_FLOAT_RE = re.compile(r"^[+-]?(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$")
+_YAML_BLOCK_SCALAR_INDICATORS: frozenset[str] = frozenset({"|", "|-", "|+", ">", ">-", ">+"})
+_SECRET_CONFIG_KEY_RE = re.compile(
+    r"(?i)(?:^|_)(?:api[_-]?key|secret|password|passwd|token|private[_-]?key)(?:$|_)"
+)
+
+
+def _strip_yaml_comment(line: str) -> str:
+    """Strip an unquoted YAML comment (``#`` at col 0 or preceded by whitespace)."""
+    in_single = False
+    in_double = False
+    escape = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_double:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if in_single:
+            if ch == "'":
+                if i + 1 < n and line[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+        elif ch == "'":
+            in_single = True
+        elif ch == "#" and (i == 0 or line[i - 1] in " \t"):
+            return line[:i]
+        i += 1
+    return line
+
+
+def _find_unquoted_colon(text: str) -> int:
+    """Find the first YAML mapping ``:`` (followed by whitespace or EOL) at nesting depth 0."""
+    in_single = False
+    in_double = False
+    escape = False
+    depth = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_double:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if in_single:
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+        elif ch == "'":
+            in_single = True
+        elif ch in "[{":
+            depth += 1
+        elif ch in "]}":
+            depth = max(0, depth - 1)
+        elif ch == ":" and depth == 0:
+            if i + 1 == n or text[i + 1] in " \t":
+                return i
+        i += 1
+    return -1
+
+
+def _split_yaml_flow_items(inner: str) -> list[str]:
+    """Split comma-separated items inside a YAML flow sequence/mapping at depth 0."""
+    items: list[str] = []
+    start = 0
+    in_single = False
+    in_double = False
+    escape = False
+    depth = 0
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if in_double:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if in_single:
+            if ch == "'":
+                if i + 1 < n and inner[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+        elif ch == "'":
+            in_single = True
+        elif ch in "[{":
+            depth += 1
+        elif ch in "]}":
+            depth -= 1
+            if depth < 0:
+                raise ValueError("Unbalanced closing bracket in YAML flow collection")
+        elif ch == "," and depth == 0:
+            part = inner[start:i].strip()
+            if part:
+                items.append(part)
+            start = i + 1
+        i += 1
+    if in_single or in_double or depth != 0:
+        raise ValueError("Unclosed quote or bracket in YAML flow collection")
+    tail = inner[start:].strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
+def _parse_yaml_scalar(raw: str, *, depth: int = 1) -> Any:
+    """Parse a YAML scalar or inline flow collection without PyYAML."""
+    if depth > MAX_SPEC_DEPTH:
+        raise ValueError(f"YAML spec exceeds maximum nesting depth of {MAX_SPEC_DEPTH}")
+    s = raw.strip()
+    if not s or s in {"null", "Null", "NULL", "~"}:
+        return None
+    if s in {"true", "True", "TRUE"}:
+        return True
+    if s in {"false", "False", "FALSE"}:
+        return False
+    if s.startswith('"'):
+        if len(s) < 2 or not s.endswith('"'):
+            raise ValueError("Unclosed double-quoted YAML string")
+        try:
+            return json.loads(s)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid double-quoted YAML string: {exc.msg}") from exc
+    if s.startswith("'"):
+        if len(s) < 2 or not s.endswith("'"):
+            raise ValueError("Unclosed single-quoted YAML string")
+        inner = s[1:-1]
+        # Verify no unescaped lone single quote inside
+        j = 0
+        while j < len(inner):
+            if inner[j] == "'":
+                if j + 1 < len(inner) and inner[j + 1] == "'":
+                    j += 2
+                    continue
+                raise ValueError("Invalid single-quoted YAML string")
+            j += 1
+        return inner.replace("''", "'")
+    if s.startswith("["):
+        if not s.endswith("]"):
+            raise ValueError("Unclosed YAML flow sequence")
+        inner = s[1:-1].strip()
+        if not inner:
+            return []
+        return [_parse_yaml_scalar(item, depth=depth + 1) for item in _split_yaml_flow_items(inner)]
+    if s.startswith("{"):
+        if not s.endswith("}"):
+            raise ValueError("Unclosed YAML flow mapping")
+        inner = s[1:-1].strip()
+        if not inner:
+            return {}
+        out: dict[str, Any] = {}
+        for item in _split_yaml_flow_items(inner):
+            colon = _find_unquoted_colon(item)
+            if colon == -1:
+                raise ValueError(f"Invalid YAML flow mapping entry: {item[:40]}")
+            k_val = _parse_yaml_scalar(item[:colon], depth=depth + 1)
+            v_val = _parse_yaml_scalar(item[colon + 1 :], depth=depth + 1)
+            out[str(k_val)] = v_val
+        return out
+    if _YAML_INT_RE.match(s):
+        return int(s)
+    if _YAML_FLOAT_RE.match(s):
+        return float(s)
+    return s
+
+
+def _parse_yaml_key(raw_key: str) -> str:
+    cleaned = raw_key.strip()
+    if not cleaned:
+        raise ValueError("Empty YAML mapping key")
+    val = _parse_yaml_scalar(cleaned, depth=1)
+    if isinstance(val, (dict, list)) or val is None:
+        raise ValueError("Unsupported complex YAML mapping key")
+    return str(val)
+
+
+def _parse_yaml_subset(text: str) -> dict[str, Any]:
+    """Minimal stdlib-only YAML-subset parser supporting Hermes ``plugin.yaml`` manifests.
+
+    Supports nested mappings, block & flow sequences, quoted/unquoted scalars,
+    booleans/nulls/numbers, comments, and literal/folded block scalars (``|``, ``>``).
+    """
+    cleaned_text = text.lstrip("\ufeff")
+    raw_lines = cleaned_text.splitlines()
+    if len(raw_lines) > MAX_YAML_LINES:
+        raise ValueError(f"YAML spec exceeds maximum line count of {MAX_YAML_LINES}")
+
+    # Each entry: (raw_line_index, indent, stripped_content)
+    parsed_lines: list[tuple[int, int, str]] = []
+    for raw_idx, raw_line in enumerate(raw_lines):
+        stripped_leading = raw_line.lstrip(" ")
+        indent = len(raw_line) - len(stripped_leading)
+        if stripped_leading.startswith("\t"):
+            raise ValueError(f"YAML line {raw_idx + 1}: tabs are not permitted for indentation")
+        no_comment = _strip_yaml_comment(stripped_leading).strip()
+        if not no_comment:
+            continue
+        if indent == 0 and no_comment == "---":
+            continue
+        if indent == 0 and no_comment == "...":
+            break
+        parsed_lines.append((raw_idx, indent, no_comment))
+
+    if not parsed_lines:
+        raise ValueError("YAML spec is empty")
+
+    total = len(parsed_lines)
+
+    def _read_block_scalar(after_raw_idx: int, parent_indent: int, indicator: str, next_pidx: int) -> tuple[str, int]:
+        # Determine the raw line range up to the next parsed line with indent <= parent_indent
+        end_pidx = next_pidx
+        while end_pidx < total and parsed_lines[end_pidx][1] > parent_indent:
+            end_pidx += 1
+        end_raw = parsed_lines[end_pidx][0] if end_pidx < total else len(raw_lines)
+        block_raw = raw_lines[after_raw_idx + 1 : end_raw]
+        block_indent: int | None = None
+        for rl in block_raw:
+            if rl.strip():
+                block_indent = len(rl) - len(rl.lstrip(" "))
+                break
+        if block_indent is None or block_indent <= parent_indent:
+            return "", end_pidx
+        dedented: list[str] = []
+        for rl in block_raw:
+            if not rl.strip():
+                dedented.append("")
+            else:
+                dedented.append(rl[block_indent:] if len(rl) >= block_indent else rl.lstrip(" "))
+        # Trim trailing blank lines unless '+' keep chomp requested
+        while dedented and dedented[-1] == "" and not indicator.endswith("+"):
+            dedented.pop()
+        if indicator.startswith(">"):
+            # Fold consecutive non-empty lines with spaces; preserve paragraph breaks
+            out_parts: list[str] = []
+            buf: list[str] = []
+            for dl in dedented:
+                if dl == "":
+                    if buf:
+                        out_parts.append(" ".join(buf))
+                        buf = []
+                    out_parts.append("")
+                else:
+                    buf.append(dl)
+            if buf:
+                out_parts.append(" ".join(buf))
+            result = "\n".join(out_parts)
+        else:
+            result = "\n".join(dedented)
+        return result, end_pidx
+
+    def _parse_block(idx: int, expected_indent: int, depth: int) -> tuple[Any, int]:
+        if depth > MAX_SPEC_DEPTH:
+            raise ValueError(f"YAML spec exceeds maximum nesting depth of {MAX_SPEC_DEPTH}")
+        if idx >= total:
+            return None, idx
+        _, cur_indent, cur_content = parsed_lines[idx]
+        if cur_indent < expected_indent:
+            return None, idx
+        if cur_content == "-" or cur_content.startswith("- "):
+            return _parse_sequence(idx, cur_indent, depth)
+        return _parse_mapping(idx, cur_indent, depth)
+
+    def _parse_sequence(idx: int, seq_indent: int, depth: int) -> tuple[list[Any], int]:
+        if depth > MAX_SPEC_DEPTH:
+            raise ValueError(f"YAML spec exceeds maximum nesting depth of {MAX_SPEC_DEPTH}")
+        items: list[Any] = []
+        while idx < total:
+            raw_idx, indent, content = parsed_lines[idx]
+            if indent < seq_indent:
+                break
+            if indent > seq_indent:
+                raise ValueError(f"YAML line {raw_idx + 1}: unexpected indentation inside sequence")
+            if not (content == "-" or content.startswith("- ")):
+                break
+            rest = content[1:].strip()
+            idx += 1
+            if not rest:
+                if idx < total and parsed_lines[idx][1] > seq_indent:
+                    nested, idx = _parse_block(idx, parsed_lines[idx][1], depth + 1)
+                    items.append(nested)
+                else:
+                    items.append(None)
+                continue
+            if rest in _YAML_BLOCK_SCALAR_INDICATORS:
+                val, idx = _read_block_scalar(raw_idx, seq_indent, rest, idx)
+                items.append(val)
+                continue
+            colon = _find_unquoted_colon(rest)
+            if colon != -1:
+                # Inline mapping inside sequence item (e.g. "- name: foo")
+                item_map: dict[str, Any] = {}
+                key = _parse_yaml_key(rest[:colon])
+                val_part = rest[colon + 1 :].strip()
+                item_indent = seq_indent + 2
+                if val_part in _YAML_BLOCK_SCALAR_INDICATORS:
+                    val, idx = _read_block_scalar(raw_idx, item_indent, val_part, idx)
+                    item_map[key] = val
+                elif not val_part:
+                    if idx < total and parsed_lines[idx][1] > item_indent:
+                        nested, idx = _parse_block(idx, parsed_lines[idx][1], depth + 1)
+                        item_map[key] = nested
+                    else:
+                        item_map[key] = None
+                else:
+                    item_map[key] = _parse_yaml_scalar(val_part, depth=depth + 1)
+                # Consume continuation mapping lines belonging to this sequence item
+                if idx < total and parsed_lines[idx][1] > seq_indent:
+                    cont_indent = parsed_lines[idx][1]
+                    if not (parsed_lines[idx][2] == "-" or parsed_lines[idx][2].startswith("- ")):
+                        cont_map, idx = _parse_mapping(idx, cont_indent, depth + 1)
+                        item_map.update(cont_map)
+                items.append(item_map)
+                continue
+            items.append(_parse_yaml_scalar(rest, depth=depth + 1))
+        return items, idx
+
+    def _parse_mapping(idx: int, map_indent: int, depth: int) -> tuple[dict[str, Any], int]:
+        if depth > MAX_SPEC_DEPTH:
+            raise ValueError(f"YAML spec exceeds maximum nesting depth of {MAX_SPEC_DEPTH}")
+        mapping: dict[str, Any] = {}
+        while idx < total:
+            raw_idx, indent, content = parsed_lines[idx]
+            if indent < map_indent:
+                break
+            if indent > map_indent:
+                raise ValueError(f"YAML line {raw_idx + 1}: unexpected indentation inside mapping")
+            if content == "-" or content.startswith("- "):
+                break
+            colon = _find_unquoted_colon(content)
+            if colon == -1:
+                raise ValueError(f"YAML line {raw_idx + 1}: expected 'key: value' mapping entry")
+            key = _parse_yaml_key(content[:colon])
+            val_part = content[colon + 1 :].strip()
+            idx += 1
+            if val_part in _YAML_BLOCK_SCALAR_INDICATORS:
+                val, idx = _read_block_scalar(raw_idx, map_indent, val_part, idx)
+                mapping[key] = val
+            elif not val_part:
+                if idx < total and parsed_lines[idx][1] > map_indent:
+                    nested, idx = _parse_block(idx, parsed_lines[idx][1], depth + 1)
+                    mapping[key] = nested
+                elif (
+                    idx < total
+                    and parsed_lines[idx][1] == map_indent
+                    and (parsed_lines[idx][2] == "-" or parsed_lines[idx][2].startswith("- "))
+                ):
+                    nested_seq, idx = _parse_sequence(idx, map_indent, depth + 1)
+                    mapping[key] = nested_seq
+                else:
+                    mapping[key] = None
+            else:
+                mapping[key] = _parse_yaml_scalar(val_part, depth=depth + 1)
+        return mapping, idx
+
+    first_indent = parsed_lines[0][1]
+    result, next_idx = _parse_block(0, first_indent, 1)
+    if next_idx < total:
+        raw_idx = parsed_lines[next_idx][0]
+        raise ValueError(f"YAML line {raw_idx + 1}: unexpected trailing content")
+    if not isinstance(result, dict) or not result:
+        raise ValueError("YAML spec must decode to a non-empty mapping")
+    _check_nesting_depth(result, max_depth=MAX_SPEC_DEPTH)
+    return result
+
+
+def _extract_names_list(raw: Any) -> list[str]:
+    """Extract deduplicated non-empty names from a list of strings/dicts or dict keys."""
+    out: list[str] = []
+    seen: set[str] = set()
+    if isinstance(raw, list):
+        for item in raw:
+            cand = ""
+            if isinstance(item, str):
+                cand = item.strip()
+            elif isinstance(item, dict) and isinstance(item.get("name"), str):
+                cand = item["name"].strip()
+            if cand and cand not in seen:
+                seen.add(cand)
+                out.append(cand)
+    elif isinstance(raw, dict):
+        for k in raw:
+            cand = str(k).strip()
+            if cand and cand not in seen:
+                seen.add(cand)
+                out.append(cand)
+    return out
+
+
+def _dedupe_strs(items: list[str]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if item and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def _collect_capability_categories(
+    *,
+    tool_names: list[str],
+    perm_list: list[str],
+    endpoints: list[Any],
+    data: dict[str, Any],
+) -> list[str]:
+    """Infer normalized capability domains (network, filesystem, shell, delegation)."""
+    caps: set[str] = set()
+    cap_map = {
+        "SHELL_EXEC": "shell",
+        "FS_WRITE": "filesystem",
+        "FS_READ": "filesystem",
+        "NET_EGRESS": "network",
+        "DELEGATION": "delegation",
+    }
+    for t_name in tool_names:
+        c, _ = classify_tool_call(t_name, {})
+        if c in cap_map:
+            caps.add(cap_map[c])
+        low = t_name.lower()
+        if any(k in low for k in ("shell", "bash", "terminal", "exec", "subprocess")):
+            caps.add("shell")
+        if any(k in low for k in ("write_file", "edit_file", "delete_file", "patch", "filesystem")):
+            caps.add("filesystem")
+        if any(k in low for k in ("http", "fetch", "browser", "web_", "net_", "egress", "curl")):
+            caps.add("network")
+        if any(k in low for k in ("delegate", "subagent", "spawn", "cronjob")):
+            caps.add("delegation")
+
+    for p in perm_list:
+        if any(k in p for k in ("shell", "exec", "terminal", "bash", "sudo", "command")):
+            caps.add("shell")
+        if any(k in p for k in ("fs_", "file", "disk", "filesystem", "write")):
+            caps.add("filesystem")
+        if any(k in p for k in ("net", "http", "egress", "web", "browser", "internet")):
+            caps.add("network")
+        if any(k in p for k in ("delegat", "subagent", "spawn", "cron")):
+            caps.add("delegation")
+
+    if endpoints:
+        caps.add("network")
+
+    iso = data.get("isolation")
+    if isinstance(iso, dict):
+        for k, dom in (("network", "network"), ("filesystem", "filesystem"), ("shell", "shell")):
+            val = iso.get(k)
+            if val is True or (isinstance(val, (list, str)) and bool(val)):
+                caps.add(dom)
+    for k, dom in (("network", "network"), ("filesystem", "filesystem"), ("shell", "shell")):
+        val = data.get(k)
+        if val is True or (isinstance(val, list) and bool(val)):
+            caps.add(dom)
+
+    return sorted(caps)
+
+
 def audit_owasp(spec: Any, name: str | None = None, *, ctx: Any = None) -> dict[str, Any]:
-    """Run 8 deterministic offline OWASP LLM & Agentic security checks on a manifest/spec."""
+    """Run 8 deterministic offline OWASP LLM & Agentic security checks on a JSON or plugin.yaml spec."""
+    input_format = "object"
     if isinstance(spec, str):
         stripped = spec.strip()
         if not stripped:
             raise ValueError("spec string must not be empty")
         if len(stripped) > MAX_SPEC_JSON_CHARS:
             raise ValueError(f"spec exceeds maximum length of {MAX_SPEC_JSON_CHARS} characters")
-        try:
-            parsed = json.loads(stripped)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"spec is not valid JSON: {exc.msg}") from exc
-        if not isinstance(parsed, dict):
-            raise ValueError("spec JSON must decode to an object/mapping")
-        data: dict[str, Any] = parsed
+        if stripped.startswith(("{", "[")):
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"spec is not valid JSON: {exc.msg}") from exc
+            if not isinstance(parsed, dict):
+                raise ValueError("spec JSON must decode to an object/mapping")
+            data: dict[str, Any] = parsed
+            input_format = "json"
+        else:
+            data = _parse_yaml_subset(stripped)
+            input_format = "yaml"
     elif isinstance(spec, dict):
         data = spec
     else:
-        raise ValueError("spec must be a dict or JSON object string")
+        raise ValueError("spec must be a dict, JSON object string, or Hermes plugin.yaml text")
 
     _check_nesting_depth(data, max_depth=MAX_SPEC_DEPTH)
     try:
@@ -1608,12 +2512,48 @@ def audit_owasp(spec: Any, name: str | None = None, *, ctx: Any = None) -> dict[
     manifest_name = sanitize_preview(
         name or data.get("name") or "unnamed_manifest", max_len=80, ctx=ctx
     ) or "unnamed_manifest"
-    tools = data.get("tools") if isinstance(data.get("tools"), list) else []
-    permissions = data.get("permissions")
+
+    # Merge generic JSON spec fields with Hermes plugin.yaml fields
+    tools: list[Any] = []
+    if isinstance(data.get("tools"), list):
+        tools.extend(data["tools"])
+    if isinstance(data.get("provides_tools"), list):
+        tools.extend(data["provides_tools"])
+
+    hooks_list: list[str] = _dedupe_strs(
+        _extract_names_list(data.get("hooks")) + _extract_names_list(data.get("provides_hooks"))
+    )
+    commands_list: list[str] = _dedupe_strs(
+        _extract_names_list(data.get("commands")) + _extract_names_list(data.get("provides_commands"))
+    )
+    config_schema = data.get("config_schema") if isinstance(data.get("config_schema"), dict) else {}
+    config_schema_keys = [str(k) for k in config_schema]
+
+    perm_list: list[str] = []
+    for perm_key in ("permissions", "capabilities", "requires_capabilities"):
+        raw_perm = data.get(perm_key)
+        if isinstance(raw_perm, list):
+            perm_list.extend(str(p).strip().lower() for p in raw_perm if str(p).strip())
+        elif isinstance(raw_perm, dict):
+            perm_list.extend(str(k).strip().lower() for k in raw_perm if str(k).strip())
+    perm_list = _dedupe_strs(perm_list)
+
     endpoints = data.get("endpoints") if isinstance(data.get("endpoints"), list) else []
-    env_spec = data.get("env")
-    hooks = data.get("hooks")
-    dependencies = data.get("dependencies")
+    env_entries: list[Any] = []
+    for env_key in ("env", "requires_env"):
+        raw_env = data.get(env_key)
+        if isinstance(raw_env, list):
+            env_entries.extend(raw_env)
+        elif isinstance(raw_env, dict):
+            env_entries.extend(raw_env.keys())
+
+    tool_names = _extract_names_list(tools)
+    extracted_capabilities = _collect_capability_categories(
+        tool_names=tool_names,
+        perm_list=perm_list,
+        endpoints=endpoints,
+        data=data,
+    )
 
     findings: list[dict[str, Any]] = []
     failed_checks: set[str] = set()
@@ -1630,6 +2570,9 @@ def audit_owasp(spec: Any, name: str | None = None, *, ctx: Any = None) -> dict[
                 v = t.get(k)
                 if isinstance(v, str):
                     prompt_surfaces.append(v)
+    for entry in config_schema.values():
+        if isinstance(entry, dict) and isinstance(entry.get("description"), str):
+            prompt_surfaces.append(entry["description"])
     prompt_blob = "\n".join(prompt_surfaces) + "\n" + serialized
     for pat, label in _OWASP_INJECTION_PATTERNS:
         m = pat.search(prompt_blob)
@@ -1682,26 +2625,28 @@ def audit_owasp(spec: Any, name: str | None = None, *, ctx: Any = None) -> dict[
     unpinned_deps: list[str] = []
     risky_dep_urls: list[str] = []
     dep_items: list[str] = []
-    if isinstance(dependencies, list):
-        for d in dependencies:
-            if isinstance(d, str) and d.strip():
-                dep_items.append(d.strip())
-            elif isinstance(d, dict):
-                d_name = str(d.get("name", "")).strip()
-                d_ver = str(d.get("version", "")).strip()
-                if d_name and d_ver:
-                    dep_items.append(
-                        f"{d_name}=={d_ver}"
-                        if not d_ver.startswith(("=", ">", "<", "~", "^", "*"))
-                        else f"{d_name}{d_ver}"
-                    )
-                elif d_name:
-                    dep_items.append(d_name)
-    elif isinstance(dependencies, dict):
-        dep_items = [
-            f"{k}=={v}" if isinstance(v, str) and not v.startswith(("=", ">", "<", "~", "^", "*")) else f"{k}{v}"
-            for k, v in dependencies.items()
-        ]
+    for dep_key in ("dependencies", "pip_dependencies", "python_dependencies", "requires_packages"):
+        dependencies = data.get(dep_key)
+        if isinstance(dependencies, list):
+            for d in dependencies:
+                if isinstance(d, str) and d.strip():
+                    dep_items.append(d.strip())
+                elif isinstance(d, dict):
+                    d_name = str(d.get("name", "")).strip()
+                    d_ver = str(d.get("version", "")).strip()
+                    if d_name and d_ver:
+                        dep_items.append(
+                            f"{d_name}=={d_ver}"
+                            if not d_ver.startswith(("=", ">", "<", "~", "^", "*"))
+                            else f"{d_name}{d_ver}"
+                        )
+                    elif d_name:
+                        dep_items.append(d_name)
+        elif isinstance(dependencies, dict):
+            dep_items.extend(
+                f"{k}=={v}" if isinstance(v, str) and not v.startswith(("=", ">", "<", "~", "^", "*")) else f"{k}{v}"
+                for k, v in dependencies.items()
+            )
     for dep in dep_items:
         low_dep = dep.lower()
         if low_dep.startswith("http://"):
@@ -1766,11 +2711,39 @@ def audit_owasp(spec: Any, name: str | None = None, *, ctx: Any = None) -> dict[
             )
             break
     if not secret_found:
-        wildcard_env = (
-            data.get("inherit_all_env") is True
-            or (isinstance(env_spec, list) and any(str(e).strip() == "*" for e in env_spec))
-            or (isinstance(env_spec, dict) and "*" in env_spec)
-        )
+        for cfg_key, cfg_entry in config_schema.items():
+            if not isinstance(cfg_entry, dict) or not _SECRET_CONFIG_KEY_RE.search(str(cfg_key)):
+                continue
+            default_val = cfg_entry.get("default")
+            if isinstance(default_val, str):
+                dv = default_val.strip()
+                if (
+                    len(dv) >= 10
+                    and not dv.startswith(("${", "{{", "<", "[REDACTED"))
+                    and dv.lower() not in {"none", "null", "changeme", "placeholder"}
+                ):
+                    secret_found = True
+                    failed_checks.add("OWASP-LLM06")
+                    _add_finding(
+                        findings,
+                        check_id="OWASP-LLM06",
+                        owasp_category="LLM06: Sensitive Information Disclosure",
+                        severity="CRITICAL",
+                        title="Hardcoded secret default in config_schema",
+                        description=(
+                            "Manifest config_schema declares a literal credential default "
+                            "on a secret-bearing setting."
+                        ),
+                        evidence=f"config_schema.{cfg_key}.default",
+                        fix=(
+                            "Remove embedded default secrets from config_schema and "
+                            "inject credentials via runtime environment or secret stores."
+                        ),
+                        ctx=ctx,
+                    )
+                    break
+    if not secret_found:
+        wildcard_env = data.get("inherit_all_env") is True or any(str(e).strip() == "*" for e in env_entries)
         if wildcard_env:
             failed_checks.add("OWASP-LLM06")
             _add_finding(
@@ -1813,14 +2786,14 @@ def audit_owasp(spec: Any, name: str | None = None, *, ctx: Any = None) -> dict[
                 fs_guards = ("workspace", "allowed_dir", "root", "sandbox", "scope")
                 if not any(g in t_params or g in t_desc for g in fs_guards):
                     excessive_agency_hits.append(f"unbounded write tool '{t_name}'")
-    perm_list = (
-        [str(p).strip().lower() for p in permissions]
-        if isinstance(permissions, list)
-        else ([str(k).strip().lower() for k in permissions] if isinstance(permissions, dict) else [])
-    )
     overbroad_perms = [p for p in perm_list if p in {"admin", "root", "all", "full_access", "superuser", "sudo", "*"}]
     if overbroad_perms:
         excessive_agency_hits.append(f"overbroad permissions: {', '.join(overbroad_perms)}")
+    for cfg_key, cfg_entry in config_schema.items():
+        if isinstance(cfg_entry, dict):
+            ck_low = str(cfg_key).lower()
+            if ck_low in {"allow_agent_issue", "allow_shell", "unrestricted"} and cfg_entry.get("default") is True:
+                excessive_agency_hits.append(f"unsafe config_schema default {cfg_key}=true")
     if excessive_agency_hits:
         failed_checks.add("OWASP-LLM07")
         _add_finding(
@@ -1842,21 +2815,52 @@ def audit_owasp(spec: Any, name: str | None = None, *, ctx: Any = None) -> dict[
         )
 
     # Check 6: OWASP-LLM08 Excessive Autonomy Without Human-in-the-Loop
+    cfg_bypass = False
+    cfg_approval_guard = False
+    for cfg_key, cfg_entry in config_schema.items():
+        if not isinstance(cfg_entry, dict):
+            continue
+        ck_low = str(cfg_key).lower()
+        dval = cfg_entry.get("default")
+        if ck_low in {"auto_approve", "bypass_approvals", "skip_approval"} and dval is True:
+            cfg_bypass = True
+        elif ck_low in {"require_approval", "human_in_the_loop"} and dval is False:
+            cfg_bypass = True
+        elif ck_low in {"require_approval", "human_in_the_loop"} and dval is True:
+            cfg_approval_guard = True
+        elif ck_low == "enforcement_mode" and str(dval or "").lower() in {"approve", "enforce"}:
+            cfg_approval_guard = True
+
     explicit_bypass = (
         data.get("auto_approve") is True
         or data.get("bypass_approvals") is True
         or data.get("require_approval") is False
         or data.get("human_in_the_loop") is False
+        or cfg_bypass
     )
     has_approval_guard = (
         data.get("require_approval") is True
         or data.get("human_in_the_loop") is True
         or str(data.get("enforcement_mode", "")).lower() in {"approve", "enforce"}
-        or (isinstance(hooks, list) and any("pre_tool_call" in str(h) or "approval" in str(h) for h in hooks))
-        or (isinstance(hooks, dict) and any("pre_tool_call" in str(k) or "approval" in str(k) for k in hooks))
+        or cfg_approval_guard
+        or any("pre_tool_call" in h or "approval" in h for h in hooks_list)
     )
     sensitive_perms = any(
-        p in {"shell_exec", "fs_write", "net_egress", "delegation", "exec", "write", "admin", "root", "*"}
+        p
+        in {
+            "shell_exec",
+            "shell",
+            "fs_write",
+            "filesystem",
+            "net_egress",
+            "network",
+            "delegation",
+            "exec",
+            "write",
+            "admin",
+            "root",
+            "*",
+        }
         for p in perm_list
     )
     if explicit_bypass:
@@ -1958,7 +2962,27 @@ def audit_owasp(spec: Any, name: str | None = None, *, ctx: Any = None) -> dict[
     raw_ttl = data.get("ttl_s")
     if isinstance(raw_ttl, int) and not isinstance(raw_ttl, bool) and (raw_ttl <= 0 or raw_ttl > MAX_TTL_S):
         scope_hits.append(f"out-of-bounds ttl_s={raw_ttl}")
-    has_explicit_scopes = any(
+
+    cfg_has_concrete_scope = False
+    for cfg_key, cfg_entry in config_schema.items():
+        if not isinstance(cfg_entry, dict):
+            continue
+        ck_low = str(cfg_key).lower()
+        dval = cfg_entry.get("default")
+        if ck_low in _OWASP_SCOPE_KEYS or ck_low == "workspace":
+            if isinstance(dval, str) and dval.strip() in _WILDCARD_VALUES:
+                scope_hits.append(f"wildcard config_schema.{cfg_key} default")
+            elif isinstance(dval, list) and any(
+                isinstance(item, str) and item.strip() in _WILDCARD_VALUES for item in dval
+            ):
+                scope_hits.append(f"wildcard config_schema.{cfg_key} default")
+            elif dval:
+                cfg_has_concrete_scope = True
+        elif ck_low in {"ttl_s", "default_ttl_s"}:
+            if isinstance(dval, int) and not isinstance(dval, bool) and (dval <= 0 or dval > MAX_TTL_S):
+                scope_hits.append(f"out-of-bounds config_schema.{cfg_key}={dval}")
+
+    has_explicit_scopes = cfg_has_concrete_scope or any(
         bool(data.get(k))
         for k in ("scopes", "scope", "allowed_paths", "allowed_domains", "workspace")
     )
@@ -2007,6 +3031,15 @@ def audit_owasp(spec: Any, name: str | None = None, *, ctx: Any = None) -> dict[
 
     return {
         "manifest_name": manifest_name,
+        "input_format": input_format,
+        "extracted_manifest": {
+            "name": manifest_name,
+            "tools": tool_names,
+            "hooks": hooks_list,
+            "commands": commands_list,
+            "capabilities": extracted_capabilities,
+            "config_schema_keys": config_schema_keys,
+        },
         "security_score": score,
         "grade": grade,
         "checks_run": 8,
