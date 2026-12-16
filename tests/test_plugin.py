@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import importlib
 import json
 import os
@@ -9,6 +10,7 @@ import sqlite3
 import stat
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -103,14 +105,14 @@ def plugin_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 def test_manifest_and_pyproject_contract():
     yaml_text = (REPO_ROOT / "plugin.yaml").read_text(encoding="utf-8")
     assert "name: capability-leases" in yaml_text
-    assert 'version: "1.1.0"' in yaml_text
+    assert 'version: "1.1.1"' in yaml_text
     assert "manifest_version: 2" in yaml_text
     assert "api_version: 1" in yaml_text
     assert "provides_middleware" not in yaml_text
     assert "requires_env: []" in yaml_text
     pkg = _load_plugin_pkg()
-    assert pkg.__version__ == "1.1.0"
-    assert pkg.broker.PLUGIN_VERSION == "1.1.0"
+    assert pkg.__version__ == "1.1.1"
+    assert pkg.broker.PLUGIN_VERSION == "1.1.1"
     for tool_name in ("lease_issue", "lease_verify", "lease_revoke", "lease_list", "lease_audit_owasp"):
         assert f"- {tool_name}" in yaml_text
     for hook_name in ("pre_tool_call", "post_tool_call"):
@@ -1679,6 +1681,195 @@ def test_thread_concurrency_issue_verify_renew_audit_hooks(plugin_env):
     db_path = hermes_home / "plugin-data" / "capability-leases" / "leases.db"
     with sqlite3.connect(str(db_path)) as conn:
         assert conn.execute("PRAGMA integrity_check(1)").fetchone()[0] == "ok"
+
+
+# ── 11. v1.1.1 ReDoS Elimination & Pre-Submission Security Audit Tests ────────
+
+
+def test_broker_does_not_import_fnmatch():
+    broker_src = (REPO_ROOT / "broker.py").read_text(encoding="utf-8")
+    tree = ast.parse(broker_src, filename="broker.py")
+    imported_modules: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported_modules.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported_modules.add(node.module.split(".")[0])
+    assert "fnmatch" not in imported_modules
+    pkg = _load_plugin_pkg()
+    assert not hasattr(pkg.broker, "fnmatch")
+
+
+def test_glob_match_redos_regression_under_50ms():
+    pkg = _load_plugin_pkg()
+    gm = pkg.broker._glob_match
+
+    # Previously catastrophic O(N^8) fnmatch backtracking payload
+    payload = "a" * 512
+    pat_8_stars = "*[a]*[a]*[a]*[a]*[a]*[a]*[a]*[a]b"
+    pat_12_stars_a = "*[a]*" * 12 + "b"
+    pat_12_stars_b = "*[a]" * 12 + "*b"
+    pat_class_run = "*" + "[a-z]" * 40 + "b"
+
+    for pat in (pat_8_stars, pat_12_stars_a, pat_12_stars_b, pat_class_run):
+        t0 = time.perf_counter()
+        result = gm(payload, pat)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert result is False
+        assert elapsed_ms < 50.0, f"Pattern {pat!r} took {elapsed_ms:.2f}ms (expected < 50ms)"
+
+
+def test_glob_match_character_classes_and_scope_integration():
+    pkg = _load_plugin_pkg()
+    gm = pkg.broker._glob_match
+    sm = pkg.broker.scope_matches
+
+    # Basic set & range classes
+    assert gm("a", "[abc]") is True
+    assert gm("c", "[abc]") is True
+    assert gm("d", "[abc]") is False
+    assert gm("m", "[a-z]") is True
+    assert gm("M", "[a-z]") is False
+    assert gm("5", "[0-9]") is True
+
+    # Both POSIX '!' and '^' negation
+    assert gm("a", "[!0-9]") is True
+    assert gm("7", "[!0-9]") is False
+    assert gm("a", "[^0-9]") is True
+    assert gm("7", "[^0-9]") is False
+
+    # Literal ']' as first char in class (and negated)
+    assert gm("]", "[]a]") is True
+    assert gm("a", "[]a]") is True
+    assert gm("b", "[]a]") is False
+    assert gm("]", "[!]]") is False
+    assert gm("x", "[!]]") is True
+    assert gm("]", "[^]]") is False
+    assert gm("x", "[^]]") is True
+
+    # Leading / trailing literal '-' and reversed range safety (empty range, never raises)
+    assert gm("-", "[-a]") is True
+    assert gm("-", "[a-]") is True
+    assert gm("a", "[z-a]") is False
+    assert gm("m", "[z-a]") is False
+    assert gm("m", "[!z-a]") is True
+
+    # Unclosed '[' treated as literal '[' (including '[]' and '[!]')
+    assert gm("[abc", "[abc") is True
+    assert gm("a", "[abc") is False
+    assert gm("[]", "[]") is True
+    assert gm("[!]", "[!]") is True
+
+    # Wildcards '?' and '*' (including collapsed '***') combined with character classes
+    assert gm("v2.py", "v?.py") is True
+    assert gm("v10.py", "v?.py") is False
+    assert gm("src/app_01.py", "src/[a-z]*_[0-9][0-9].py") is True
+    assert gm("src/App_01.py", "src/[a-z]*_[0-9][0-9].py") is False
+    assert gm("abc", "***[a-z]***") is True
+
+    # Integrated URL and filesystem scope matching with character classes
+    assert sm("src/[a-z]*.py", "src/broker.py", capability="FS_WRITE") is True
+    assert sm("src/[a-z]*.py", "src/123.py", capability="FS_WRITE") is False
+    assert sm("api-[0-9].github.com", "https://api-3.github.com/v1/repos", capability="NET_EGRESS") is True
+    assert sm("api-[0-9].github.com", "https://api-x.github.com/v1/repos", capability="NET_EGRESS") is False
+    assert sm("https://api.github.com/v[1-2]/*", "https://api.github.com/v2/items", capability="NET_EGRESS") is True
+    assert sm("https://api.github.com/v[1-2]/*", "https://api.github.com/v3/items", capability="NET_EGRESS") is False
+
+
+def test_v111_security_audit_hardening(plugin_env, monkeypatch: pytest.MonkeyPatch):
+    pkg, ctx, _ = plugin_env
+    ctx.settings["enforcement_mode"] = "enforce"
+    pre_hook = ctx.hooks["pre_tool_call"][0]
+
+    # 1. Linear-time PEM redaction on adversarial repeated headers (< 100ms)
+    syn_begin = "-----BEG" + "IN RSA PRIVATE KEY-----"
+    syn_end = "-----END " + "RSA PRIVATE KEY-----"
+    adv_pem = (syn_begin + " ") * 2000 + "tail"
+    t0 = time.perf_counter()
+    red_adv = pkg.broker.redact_text(adv_pem, ctx=ctx)
+    assert (time.perf_counter() - t0) * 1000.0 < 100.0
+    assert syn_begin not in red_adv
+    assert "[REDACTED_PRIVATE_KEY]" in red_adv
+
+    full_pem = f"prefix {syn_begin}\nSYNTHETIC_BODY_LINE\n{syn_end} suffix"
+    red_full = pkg.broker.redact_text(full_pem, ctx=ctx)
+    assert "SYNTHETIC_BODY_LINE" not in red_full
+    assert red_full == "prefix [REDACTED_PRIVATE_KEY] suffix"
+
+    # 2. Percent-encoded URL traversal blocked in scope matching and scope validation
+    assert (
+        pkg.broker.scope_matches(
+            "https://api.github.com/repos/*",
+            "https://api.github.com/repos/nous/%2e%2e/%2e%2e/admin/keys",
+            capability="NET_EGRESS",
+        )
+        is False
+    )
+    with pytest.raises(ValueError, match="traversal"):
+        pkg.broker.validate_scope("https://api.github.com/repos/%2e%2e/admin/*")
+
+    # 3. Process-substitution subshells blocked on narrow SHELL_EXEC scopes
+    assert pkg.broker.scope_matches("pytest *", "pytest <(rm -rf /)", capability="SHELL_EXEC") is False
+    assert pkg.broker.scope_matches("pytest *", "pytest >(tee /tmp/pwn)", capability="SHELL_EXEC") is False
+
+    # 4. Decoy-key multi-target smuggling blocked in enforce mode
+    pkg.broker.issue_lease("FS_WRITE", 300, "src/*")
+    decoy_v4a = "*** Begin Patch\n*** Update File: /etc/hosts\n@@\n*** End Patch"
+    blk_decoy_patch = pre_hook(
+        tool_name="patch",
+        args={"path": "src/ok.py", "patch": decoy_v4a},
+        tool_call_id="tc_decoy_patch",
+    )
+    assert isinstance(blk_decoy_patch, dict) and blk_decoy_patch["action"] == "block"
+
+    blk_move = pre_hook(
+        tool_name="move_file",
+        args={"path": "src/ok.py", "destination": "/outside/pwn.py"},
+        tool_call_id="tc_move_smuggle",
+    )
+    assert isinstance(blk_move, dict) and blk_move["action"] == "block"
+
+    pkg.broker.issue_lease("NET_EGRESS", 300, "*.python.org")
+    blk_web = pre_hook(
+        tool_name="web_extract",
+        args={"url": "https://docs.python.org/3/", "urls": ["https://evil.example.org/steal"]},
+        tool_call_id="tc_decoy_web",
+    )
+    assert isinstance(blk_web, dict) and blk_web["action"] == "block"
+
+    pkg.broker.issue_lease("DELEGATION", 300, "audit *")
+    blk_del = pre_hook(
+        tool_name="delegate_task",
+        args={"goal": "audit repo", "tasks": [{"goal": "deploy prod"}]},
+        tool_call_id="tc_decoy_del",
+    )
+    assert isinstance(blk_del, dict) and blk_del["action"] == "block"
+
+    # 5. DAG expansion bomb rejected cleanly by OWASP auditor before json.dumps
+    dag_node: Any = {"x": 1}
+    for _ in range(18):
+        dag_node = [dag_node, dag_node]
+    dag_resp = json.loads(ctx.tools["lease_audit_owasp"]["handler"]({"spec": {"name": "dag", "bomb": dag_node}}))
+    assert dag_resp["ok"] is False
+    assert dag_resp["error"]["code"] == "invalid_spec"
+
+    # 6. Classification errors fail closed in approve and enforce modes
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("synthetic classifier failure")
+
+    monkeypatch.setattr(pkg.broker, "classify_tool_call_targets", _boom)
+    ctx.settings["enforcement_mode"] = "enforce"
+    fc_blk = pre_hook(tool_name="terminal", args={"command": "echo hi"}, tool_call_id="tc_fc_cls1")
+    assert isinstance(fc_blk, dict) and fc_blk["action"] == "block"
+
+    ctx.settings["enforcement_mode"] = "approve"
+    fc_app = pre_hook(tool_name="terminal", args={"command": "echo hi"}, tool_call_id="tc_fc_cls2")
+    assert isinstance(fc_app, dict) and fc_app["action"] == "approve"
+
+    ctx.settings["enforcement_mode"] = "audit"
+    assert pre_hook(tool_name="terminal", args={"command": "echo hi"}, tool_call_id="tc_fc_cls3") is None
+
 
 
 

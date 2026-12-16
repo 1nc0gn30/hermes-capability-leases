@@ -20,7 +20,7 @@ from typing import Any, Optional
 
 from . import broker, schemas, tools
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 
 _STATE_LOCK = threading.RLock()
 _ACTIVE_CTX: Any = None
@@ -84,15 +84,31 @@ def _on_pre_tool_call(
       unverified sensitive execution.
     """
     ctx = _get_ctx()
+    settings = tools.get_settings(ctx)
+    mode = settings["enforcement_mode"]
+    default_ttl = settings["default_ttl_s"]
     try:
         capability, targets = broker.classify_tool_call_targets(tool_name, args)
         if capability is None:
             return None
-        settings = tools.get_settings(ctx)
-        mode = settings["enforcement_mode"]
-        default_ttl = settings["default_ttl_s"]
-    except Exception:
-        return None
+    except Exception as exc:
+        if mode == "audit":
+            return None
+        err_preview = broker.sanitize_preview(str(exc), max_len=120, ctx=ctx) or "classification error"
+        safe_tool = broker.sanitize_preview(tool_name, max_len=64, ctx=ctx) or "unknown"
+        if mode == "approve":
+            return {
+                "action": "approve",
+                "rule_key": f"capability-leases:UNKNOWN:{safe_tool}",
+                "message": (
+                    f"Capability classification failed for {safe_tool} ({err_preview}); "
+                    "human approval required."
+                ),
+            }
+        return {
+            "action": "block",
+            "message": f"Blocked: capability classification failed for {safe_tool} ({err_preview}).",
+        }
 
     primary_target = targets[0] if targets else "*"
     target_preview = broker.sanitize_preview(primary_target, ctx=ctx) or "*"

@@ -4,6 +4,21 @@ All notable changes to `hermes-capability-leases` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - 2026-12-16
+
+### Security
+- **Eliminated `fnmatch` ReDoS in `_glob_match`**: Removed `import fnmatch` completely and replaced the `fnmatch.fnmatchcase` character-class fallback with a 100% pure-Python `O(N * M)` tokenized two-pointer glob matcher supporting `*`, `?`, and POSIX `[abc]` / `[a-z]` / `[!a-z]` / `[^a-z]` character classes (including leading literal `]`, unclosed `[` as literal `[`, leading/trailing literal `-`, and safe empty handling of reversed ranges) with zero regex calls and zero polynomial/exponential backtracking.
+- **Linear-time redaction & bounded regex hygiene**: Replaced the multi-line PEM block regex with a strict `O(N)` linear-time scanner (`_redact_pem_blocks`), replaced `_V4A_PATCH_PATH_RE` with a zero-regex linear-time V4A patch path extractor (`_extract_v4a_patch_paths`), capped `sanitize_preview` input length, and enforced bounded quantifiers across every constant regex in `broker.py`.
+- **Anti-smuggling & fail-closed hardening**:
+  - Closed decoy-key multi-target smuggling vectors in `classify_tool_call_targets` (`patch` with decoy `path` + V4A `patch`, `move_file`/`rename_file` source + destination, `web_extract` `url` + `urls`, `browser_*` `url` + `code`, `skill_manage` `name` + `operations`, and `delegate_task` `goal` + `tasks`).
+  - Added percent-decoded (`unquote`) URL path normalization in `_match_url_scope` and `validate_scope` to block `%2e%2e` traversal sequences.
+  - Extended narrow `SHELL_EXEC` chain defense with process-substitution tokens (`<(` and `>(`).
+  - Made `pre_tool_call` strictly fail-closed in `approve` and `enforce` modes if tool classification raises an unexpected error, and tightened SQLite `-wal`/`-shm` sidecars to `0o600`.
+  - Added a visited-node cap (`MAX_SPEC_NODES = 50_000`) to `_check_nesting_depth` to block DAG expansion bombs, capped `_parse_yaml_subset` input length directly, and replaced `O(U^2)` URL deduplication in `audit_owasp` with a `set`.
+
+### Added
+- Regression tests verifying `< 50ms` linear-time execution on adversarial 8-star and 12-star character-class ReDoS glob payloads, POSIX character-class edge cases, zero `fnmatch` import in `broker.py`, decoy-key multi-target smuggling defenses, `%2e%2e` URL traversal blocking, linear-time PEM redaction, and DAG bomb rejection.
+
 ## [1.1.0] - 2026-12-14
 
 ### Added

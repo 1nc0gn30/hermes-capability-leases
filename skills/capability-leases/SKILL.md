@@ -1,7 +1,7 @@
 ---
 name: capability-leases
 description: "Inspect time-bounded HMAC-SHA256 capability leases, guide operator grants, and run offline OWASP LLM & Agentic manifest security audits."
-version: "1.1.0"
+version: "1.1.1"
 author: "Neal Frazier Tech (@1nc0gn30)"
 ---
 

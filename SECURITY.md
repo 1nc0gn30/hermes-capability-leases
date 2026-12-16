@@ -4,8 +4,8 @@
 
 | Version | Supported |
 |---|---|
-| `1.1.x` | Yes |
-| `1.0.x` | Upgrade to `1.1.x` |
+| `1.1.1` (`1.1.x`) | Yes |
+| `1.0.x` | Upgrade to `1.1.1` |
 
 ---
 
@@ -50,7 +50,7 @@
 - Durable state is stored strictly under `<HERMES_HOME>/plugin-data/capability-leases/` (resolved dynamically per profile via `get_hermes_home()` / `mkdir_under_hermes_home()` with `ImportError` fallback). Zero writes target the plugin install directory.
 - Read-only queries (`/leases audit`, `lease_list`, `lease_verify`) create zero directories or database files when run against a fresh `HERMES_HOME`.
 - SQLite tables are bounded: `audit_log` is pruned to at most 5,000 rows, and expired/revoked `leases` history is pruned beyond 2,000 rows without evicting active leases.
-- Scope matching enforces lexical path normalization (blocking `..` traversal), strict URL hostname/port parsing (blocking query/path/userinfo spoofing), shell chaining token defense on narrow `SHELL_EXEC` scopes, multi-target batch verification, and linear-time ReDoS-free glob matching.
+- **Scope Matching & ReDoS Protection**: Scope matching enforces lexical path normalization (blocking `..` traversal), strict URL hostname/port parsing with percent-decoded path normalization (blocking `%2e%2e`, query, path, and userinfo spoofing), shell chaining and process-substitution (`<(` / `>(`) defense on narrow `SHELL_EXEC` scopes, decoy-resistant multi-target batch verification, and a 100% pure-Python `O(N * M)` tokenized two-pointer glob matcher supporting `*`, `?`, and POSIX `[...]` character classes with zero `fnmatch` or user-supplied regex execution. All constant regexes use strictly bounded quantifiers and capped input sizes.
 
 ---
 

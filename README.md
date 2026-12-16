@@ -5,7 +5,7 @@
 Time-bounded HMAC-SHA256 capability leases, `pre_tool_call` / `post_tool_call` governance hooks, operator `/leases` slash controls, fail-closed SQLite corrupt-DB auto-quarantine, and an offline 8-check OWASP LLM & Agentic manifest auditor (JSON + Hermes `plugin.yaml`) for [Hermes Agent](https://github.com/NousResearch/hermes-agent).
 
 - **Catalog name:** `capability-leases`
-- **Version:** `1.1.0`
+- **Version:** `1.1.1`
 - **Toolset:** `capability_leases`
 - **Runtime dependencies:** None (Python 3.10+ standard library only)
 - **Plugin host isolation:** `host` (`host_ready: true`)
@@ -44,10 +44,10 @@ Read-only lease inspection tools (`lease_verify`, `lease_list`, `lease_audit_owa
 ### Scope Anti-Bypass Protections
 
 - **Filesystem path normalization (`FS_READ` / `FS_WRITE`)**: Targets and scopes are lexically normalized before matching so traversal sequences such as `/workspace/foo/../../outside/secret.txt` cannot match `/workspace/*`, and `..` segments are refused in granted scopes.
-- **Strict URL/host matching (`NET_EGRESS`)**: Host scopes (`*.github.com`) match only the parsed URL hostname/port (never path, query, or `@` userinfo), and full URL scopes normalize URL paths before matching.
-- **Shell chaining defense (`SHELL_EXEC`)**: Narrow command scopes (such as `pytest *`) reject unpermitted shell chaining/subshell tokens (`&&`, `||`, `;`, `|`, `$(`, backticks, newlines) unless explicitly present in the granted scope.
-- **Multi-target batch verification**: Every URL in `web_extract.urls` / `browser_exec.code`, every file path in V4A `patch`, every operation in `skill_manage.operations`, and every task in `delegate_task.tasks` must be covered by an active, HMAC-valid lease.
-- **ReDoS-free matching**: Scope matching uses a linear-time glob matcher with bounded target and pattern lengths.
+- **Strict URL/host matching (`NET_EGRESS`)**: Host scopes (`*.github.com`) match only the parsed URL hostname/port (never path, query, or `@` userinfo), and full URL scopes percent-decode and normalize URL paths (blocking `%2e%2e` traversal) before matching.
+- **Shell chaining defense (`SHELL_EXEC`)**: Narrow command scopes (such as `pytest *`) reject unpermitted shell chaining and subshell tokens (`&&`, `||`, `;`, `|`, `$(`, `<(`, `>(`, backticks, newlines) unless explicitly present in the granted scope.
+- **Multi-target batch verification**: Every URL in `web_extract.urls` / `browser_exec.code`, every source/destination path in `move_file`/`rename_file`, every file path in V4A `patch`, every operation in `skill_manage.operations`, and every task in `delegate_task.tasks` must be covered by an active, HMAC-valid lease (including when decoy single-target keys are passed alongside batch arguments).
+- **ReDoS-free linear-time glob matching**: Scope matching uses a 100% pure-Python `O(N * M)` tokenized two-pointer glob matcher supporting `*`, `?`, and POSIX `[...]` / `[!...]` / `[^...]` character classes with zero `fnmatch`/regex execution and bounded target and pattern lengths.
 
 ---
 
@@ -56,7 +56,7 @@ Read-only lease inspection tools (`lease_verify`, `lease_list`, `lease_audit_owa
 | Tool | Purpose |
 |---|---|
 | `lease_issue` | Issue a signed, time-bounded capability lease (TTL `60`-`86400` s). Blocked with `operator_required` unless `allow_agent_issue: true` is configured. |
-| `lease_verify` | Constant-time HMAC-SHA256 verification of a `lease_id`, checking signature integrity, revocation, expiration, capability, and `fnmatch` scope glob match. |
+| `lease_verify` | Constant-time HMAC-SHA256 verification of a `lease_id`, checking signature integrity, revocation, expiration, capability, and linear-time scope glob match (`*`, `?`, `[...]`). |
 | `lease_revoke` | Immediately revoke a capability lease by `lease_id`. |
 | `lease_list` | List leases with live cryptographic integrity/TTL status plus a compact, redacted audit log summary. |
 | `lease_audit_owasp` | Run 8 deterministic offline OWASP LLM & Agentic checks on a JSON spec (`spec` / `spec_json`) or Hermes `plugin.yaml` text (`spec_yaml`), returning a `0`-`100` score, `A`-`F` grade, extracted manifest inventory, findings, and concrete fixes. |

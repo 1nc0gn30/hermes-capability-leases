@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import contextlib
 import errno
-import fnmatch
 import hashlib
 import hmac
 import ipaddress
@@ -27,10 +26,10 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, TypeVar
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 PLUGIN_NAME = "capability-leases"
-PLUGIN_VERSION = "1.1.0"
+PLUGIN_VERSION = "1.1.1"
 
 _T = TypeVar("_T")
 
@@ -59,9 +58,11 @@ MAX_LEASE_ID_LEN = 64
 MAX_SCOPE_LEN = 256
 MAX_NOTE_LEN = 240
 MAX_PREVIEW_LEN = 160
+MAX_PREVIEW_INPUT_LEN = 32_768
 MAX_TARGET_MATCH_LEN = 4096
 MAX_SPEC_JSON_CHARS = 256_000
 MAX_SPEC_DEPTH = 24
+MAX_SPEC_NODES = 50_000
 MAX_YAML_LINES = 5000
 MAX_SIGNING_KEY_BYTES = 512
 
@@ -77,8 +78,12 @@ LEASE_MANAGEMENT_TOOLS: frozenset[str] = frozenset(
 _LOCK = threading.RLock()
 _BOUND_CTX: Any = None
 
-# Fallback redaction regexes (bounded quantifiers for ReDoS safety; assembled cleanly
-# to avoid static false positives).
+# Fallback redaction regexes (strictly bounded quantifiers for ReDoS safety; assembled
+# cleanly to avoid static false positives).
+_PEM_BEGIN_RE = re.compile("-----BEG" + r"IN [A-Z0-9 ]{0,40}PRIVATE KEY-----")
+_PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----")
+_CONTROL_WS_RE = re.compile(r"[\r\n\t\x00-\x1f\x7f]{1,32768}")
+
 _REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"Bearer\s{1,8}[A-Za-z0-9._\-]{12,512}", re.IGNORECASE), "Bearer [REDACTED]"),
     (re.compile(r"://[^/\s:@]{1,128}:[^/\s@]{1,256}@"), "://[REDACTED]@"),
@@ -101,17 +106,6 @@ _REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(r"\beyJ[A-Za-z0-9_-]{8,512}\.eyJ[A-Za-z0-9_-]{8,512}\.[A-Za-z0-9_-]{8,512}\b"),
         "[REDACTED_JWT]",
-    ),
-    (
-        re.compile(
-            "-----BEG"
-            + r"IN [A-Z0-9 ]{0,40}PRIVATE KEY-----[\s\S]{0,16384}?-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----"
-        ),
-        "[REDACTED_PRIVATE_KEY]",
-    ),
-    (
-        re.compile("-----BEG" + r"IN [A-Z0-9 ]{0,40}PRIVATE KEY-----"),
-        "[REDACTED_PRIVATE_KEY]",
     ),
     (
         re.compile(
@@ -207,12 +201,14 @@ _DELEGATION_EXACT: frozenset[str] = frozenset(
     }
 )
 
-_V4A_PATCH_PATH_RE = re.compile(
-    r"^\*{3}\s+(?:Update File|Add File|Delete File|Move to):\s*(.+?)\s*$",
-    re.MULTILINE,
+_V4A_PATCH_PREFIXES: tuple[str, ...] = (
+    "Update File:",
+    "Add File:",
+    "Delete File:",
+    "Move to:",
 )
-_SHELL_CHAIN_TOKENS: tuple[str, ...] = ("&&", "||", ";", "|", "$(", "`", "\n", "\r")
-_WIN_DRIVE_RE = re.compile(r"^([A-Za-z]:)(/.*)?$")
+_SHELL_CHAIN_TOKENS: tuple[str, ...] = ("&&", "||", ";", "|", "$(", "`", "<(", ">(", "\n", "\r")
+_WIN_DRIVE_RE = re.compile(r"^([A-Za-z]:)(/[^\x00]{0,4096})?$")
 
 
 def bind_context(ctx: Any) -> None:
@@ -335,6 +331,29 @@ def is_protected_store_path(target: str, *, data_dir: Path | None = None) -> boo
     return False
 
 
+def _redact_pem_blocks(text: str) -> str:
+    """Linear-time O(N) redaction of PEM private-key blocks and standalone headers."""
+    if "PRIVATE KEY-----" not in text:
+        return text
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        m_begin = _PEM_BEGIN_RE.search(text, pos)
+        if m_begin is None:
+            out.append(text[pos:])
+            break
+        out.append(text[pos : m_begin.start()])
+        after_begin = m_begin.end()
+        window_end = min(n, after_begin + 16384)
+        m_next_begin = _PEM_BEGIN_RE.search(text, after_begin, window_end)
+        search_limit = m_next_begin.start() if m_next_begin is not None else window_end
+        m_end = _PEM_END_RE.search(text, after_begin, search_limit)
+        out.append("[REDACTED_PRIVATE_KEY]")
+        pos = m_end.end() if m_end is not None else after_begin
+    return "".join(out)
+
+
 def redact_text(text: str, ctx: Any = None, *, scrub_home_paths: bool = True) -> str:
     """Redact secrets using ``ctx.redact_text(..., force=True)``, fallback regexes, and home-path scrubbing."""
     if not isinstance(text, str):
@@ -350,6 +369,7 @@ def redact_text(text: str, ctx: Any = None, *, scrub_home_paths: bool = True) ->
                 text = redacted
         except Exception:
             pass
+    text = _redact_pem_blocks(text)
     for pattern, replacement in _REDACTION_PATTERNS:
         text = pattern.sub(replacement, text)
     if scrub_home_paths:
@@ -363,8 +383,11 @@ def sanitize_preview(value: Any, *, max_len: int = MAX_PREVIEW_LEN, ctx: Any = N
     if value is None:
         return ""
     raw = value if isinstance(value, str) else str(value)
+    input_cap = max(max_len * 4, MAX_PREVIEW_INPUT_LEN)
+    if len(raw) > input_cap:
+        raw = raw[:input_cap]
     redacted = redact_text(raw, ctx=ctx, scrub_home_paths=True)
-    compact = re.sub(r"[\r\n\t\x00-\x1f\x7f]+", " ", redacted).strip()
+    compact = _CONTROL_WS_RE.sub(" ", redacted).strip()
     if len(compact) > max_len:
         return compact[: max_len - 3] + "..."
     return compact
@@ -651,6 +674,10 @@ def _open_and_init_db_once(db_path: Path) -> sqlite3.Connection:
             if _is_corruption_error(exc):
                 raise
         conn.executescript(_SCHEMA_SQL)
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(f"{db_path}{suffix}")
+            if os.path.lexists(sidecar):
+                _tighten_file_mode_0600(sidecar)
         return conn
     except Exception:
         with contextlib.suppress(Exception):
@@ -790,49 +817,128 @@ def validate_scope(scope: Any) -> str:
         raise ValueError(f"scope exceeds maximum length of {MAX_SCOPE_LEN} characters")
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
         raise ValueError("scope must not contain control characters")
-    # Refuse parent-directory traversal segments inside scope patterns
+    # Refuse parent-directory traversal segments inside scope patterns (filesystem and URL paths)
     slash_norm = cleaned.replace("\\", "/")
-    if "://" not in slash_norm and any(seg == ".." for seg in slash_norm.split("/")):
+    if "://" in slash_norm:
+        try:
+            u_path = unquote(urlsplit(slash_norm).path or "")
+        except ValueError as exc:
+            raise ValueError("scope URL is malformed") from exc
+        if "\x00" in u_path or any(seg == ".." for seg in u_path.split("/")):
+            raise ValueError("scope must not contain '..' path traversal segments")
+    elif any(seg == ".." for seg in slash_norm.split("/")):
         raise ValueError("scope must not contain '..' path traversal segments")
     return redact_text(cleaned, scrub_home_paths=False)
 
 
-def _linear_glob_match(text: str, pattern: str) -> bool:
-    """O(N*M) ReDoS-free glob matcher supporting ``*`` and ``?`` wildcards."""
+_GlobToken = tuple[str, Any]
+
+
+def _tokenize_glob(pattern: str) -> list[_GlobToken]:
+    """Tokenize a glob pattern into ``*``, ``?``, literal, and POSIX ``[...]`` class tokens in O(M)."""
+    tokens: list[_GlobToken] = []
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "*":
+            if not tokens or tokens[-1][0] != "star":
+                tokens.append(("star", None))
+            i += 1
+        elif ch == "?":
+            tokens.append(("any", None))
+            i += 1
+        elif ch == "[":
+            j = i + 1
+            negated = False
+            if j < n and pattern[j] in ("!", "^"):
+                negated = True
+                j += 1
+            body_start = j
+            if j < n and pattern[j] == "]":
+                j += 1
+            close = pattern.find("]", j)
+            if close == -1:
+                tokens.append(("lit", "["))
+                i += 1
+                continue
+            body = pattern[body_start:close]
+            chars: set[str] = set()
+            ranges: list[tuple[str, str]] = []
+            k = 0
+            m = len(body)
+            while k < m:
+                if k + 2 < m and body[k + 1] == "-":
+                    lo = body[k]
+                    hi = body[k + 2]
+                    if ord(lo) <= ord(hi):
+                        ranges.append((lo, hi))
+                    k += 3
+                else:
+                    chars.add(body[k])
+                    k += 1
+            tokens.append(("class", (negated, frozenset(chars), tuple(ranges))))
+            i = close + 1
+        else:
+            tokens.append(("lit", ch))
+            i += 1
+    return tokens
+
+
+def _match_glob_token(kind: str, val: Any, ch: str) -> bool:
+    """Evaluate a single non-star glob token against one character."""
+    if kind == "any":
+        return True
+    if kind == "lit":
+        return ch == val
+    negated, chars, ranges = val
+    hit = ch in chars or any(lo <= ch <= hi for lo, hi in ranges)
+    return not hit if negated else hit
+
+
+def _glob_match(text: str, pattern: str) -> bool:
+    """Pure-Python O(N*M) ReDoS-free case-sensitive glob matcher.
+
+    Natively supports ``*``, ``?``, and POSIX character classes (``[abc]``, ``[a-z]``,
+    ``[!a-z]``, ``[^a-z]``, leading literal ``]``, unclosed ``[`` as literal, and safe
+    empty handling of reversed ranges) with zero regex calls and zero exponential or
+    polynomial backtracking.
+    """
+    if not isinstance(text, str) or not isinstance(pattern, str):
+        return False
+    if len(text) > MAX_TARGET_MATCH_LEN or len(pattern) > MAX_SCOPE_LEN:
+        return False
+
+    tokens = _tokenize_glob(pattern)
     ti = 0
     pi = 0
     star_pi = -1
     star_ti = 0
     t_len = len(text)
-    p_len = len(pattern)
+    p_len = len(tokens)
+
     while ti < t_len:
-        if pi < p_len and (pattern[pi] == "?" or pattern[pi] == text[ti]):
-            ti += 1
-            pi += 1
-        elif pi < p_len and pattern[pi] == "*":
-            star_pi = pi
-            star_ti = ti
-            pi += 1
-        elif star_pi != -1:
+        if pi < p_len:
+            kind, val = tokens[pi]
+            if kind == "star":
+                star_pi = pi
+                star_ti = ti
+                pi += 1
+                continue
+            if _match_glob_token(kind, val, text[ti]):
+                ti += 1
+                pi += 1
+                continue
+        if star_pi != -1:
             pi = star_pi + 1
             star_ti += 1
             ti = star_ti
         else:
             return False
-    while pi < p_len and pattern[pi] == "*":
+
+    while pi < p_len and tokens[pi][0] == "star":
         pi += 1
     return pi == p_len
-
-
-def _glob_match(text: str, pattern: str) -> bool:
-    """ReDoS-safe case-sensitive glob matcher (supports ``*``, ``?``, and bounded ``[...]``)."""
-    if len(text) > MAX_TARGET_MATCH_LEN or len(pattern) > MAX_SCOPE_LEN:
-        return False
-    if "[" in pattern and "]" in pattern:
-        if pattern.count("*") <= 8:
-            return fnmatch.fnmatchcase(text, pattern)
-        return False
-    return _linear_glob_match(text, pattern)
 
 
 def _normalize_fs_path(raw: str) -> str | None:
@@ -901,8 +1007,11 @@ def _match_url_scope(norm_scope: str, norm_target: str) -> bool:
     if s_port is not None and s_port != t_port:
         return False
 
-    # Normalize URL paths so "/repos/a/../../admin" becomes "/admin" before matching.
-    t_path = posixpath.normpath(t_parts.path or "/")
+    # Percent-decode and normalize URL paths so "/repos/a/%2e%2e/%2e%2e/admin" becomes "/admin".
+    decoded_t_path = unquote(t_parts.path or "/")
+    if "\x00" in decoded_t_path:
+        return False
+    t_path = posixpath.normpath(decoded_t_path.replace("\\", "/"))
     s_path = s_parts.path or "/*"
     if s_parts.query:
         t_full_pq = f"{t_path}?{t_parts.query}"
@@ -1359,7 +1468,16 @@ def renew_lease(
                 "reason": evaluated["reason"],
             }
 
-        assert key is not None  # guaranteed when evaluated["signature_valid"] is True
+        if key is None:
+            return {
+                "found": True,
+                "renewed": False,
+                "lease_id": clean_id,
+                "capability": evaluated["capability"],
+                "scope": evaluated["scope"],
+                "status": "unverifiable",
+                "reason": "signing_key_missing",
+            }
         old_expires_at = int(row["expires_at"])
         new_expires_at = old_expires_at + extra_seconds
         new_remaining_s = new_expires_at - current_ts
@@ -1685,8 +1803,8 @@ def record_audit_event(
     _run_db_op(data_dir, _op)
 
 
-def _extract_all_strs(args: dict[str, Any], keys: tuple[str, ...]) -> list[str]:
-    """Extract all non-empty string targets from scalar or list values under *keys*."""
+def _extract_first_key_strs(args: dict[str, Any], keys: tuple[str, ...]) -> list[str]:
+    """Extract all non-empty string targets from the first present key in *keys*."""
     found: list[str] = []
     for key in keys:
         val = args.get(key)
@@ -1701,12 +1819,52 @@ def _extract_all_strs(args: dict[str, Any], keys: tuple[str, ...]) -> list[str]:
     return []
 
 
+def _extract_combined_strs(args: dict[str, Any], keys: tuple[str, ...]) -> list[str]:
+    """Extract deduplicated non-empty string targets across ALL present keys in *keys*."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for key in keys:
+        val = args.get(key)
+        if isinstance(val, str):
+            item = val.strip()
+            if item and item not in seen:
+                seen.add(item)
+                found.append(item)
+        elif isinstance(val, list):
+            for entry in val:
+                if isinstance(entry, str):
+                    item = entry.strip()
+                    if item and item not in seen:
+                        seen.add(item)
+                        found.append(item)
+    return found
+
+
+def _extract_v4a_patch_paths(raw_patch: str) -> list[str]:
+    """Linear-time, zero-regex extractor for all file paths inside a V4A patch payload."""
+    paths: list[str] = []
+    seen: set[str] = set()
+    for line in raw_patch.splitlines():
+        if not line.startswith("***"):
+            continue
+        rest = line[3:].lstrip(" \t")
+        for prefix in _V4A_PATCH_PREFIXES:
+            if rest.startswith(prefix):
+                candidate = rest[len(prefix) :].strip()
+                if candidate and candidate not in seen:
+                    seen.add(candidate)
+                    paths.append(candidate)
+                break
+    return paths
+
+
 def classify_tool_call_targets(tool_name: str, args: Any = None) -> tuple[str | None, list[str]]:
     """Map a Hermes tool invocation to ``(capability, targets)``.
 
-    Extracts EVERY target for batch tools (``web_extract.urls``, V4A ``patch``,
-    ``delegate_task.tasks``, ``skill_manage.operations``, ``browser_exec.code``)
-    so a single leased target cannot smuggle unleased targets in the same call.
+    Extracts EVERY target for batch and multi-path tools (``web_extract.urls``, V4A ``patch``,
+    ``move_file``/``rename_file`` source+destination, ``delegate_task.tasks``,
+    ``skill_manage.operations``, ``browser_exec.code``) even when decoy single-target keys
+    are also supplied, so a single leased target cannot smuggle unleased targets in the same call.
     """
     if not isinstance(tool_name, str) or not tool_name.strip():
         return None, []
@@ -1717,64 +1875,66 @@ def classify_tool_call_targets(tool_name: str, args: Any = None) -> tuple[str | 
     arg_map = args if isinstance(args, dict) else {}
 
     if low in _SHELL_EXACT or any(tok in low for tok in ("terminal", "shell", "subprocess")):
-        targets = _extract_all_strs(
+        targets = _extract_first_key_strs(
             arg_map, ("command", "cmd", "code", "script", "data", "action", "session_id", "workdir")
         )
         return "SHELL_EXEC", targets or [low]
 
     if low in _FS_WRITE_EXACT or low.startswith(("write_", "edit_", "patch_", "delete_", "remove_")):
-        targets = _extract_all_strs(
-            arg_map, ("path", "file_path", "target_path", "destination", "filename", "name")
+        targets = _extract_combined_strs(
+            arg_map, ("path", "file_path", "target_path", "destination", "src", "source", "dst", "filename")
         )
-        if not targets and low in {"patch", "apply_patch"}:
+        if not targets:
+            targets = _extract_first_key_strs(arg_map, ("name",))
+        if low in {"patch", "apply_patch"}:
             raw_patch = arg_map.get("patch")
             if isinstance(raw_patch, str) and raw_patch.strip():
-                v4a_paths = [m.group(1).strip() for m in _V4A_PATCH_PATH_RE.finditer(raw_patch) if m.group(1).strip()]
-                if v4a_paths:
-                    targets = v4a_paths
-        if not targets and low == "skill_manage":
+                for v4a_path in _extract_v4a_patch_paths(raw_patch):
+                    if v4a_path not in targets:
+                        targets.append(v4a_path)
+        if low == "skill_manage":
             ops = arg_map.get("operations")
             if isinstance(ops, list):
-                op_targets = [
-                    str(op["name"]).strip()
-                    for op in ops
-                    if isinstance(op, dict) and isinstance(op.get("name"), str) and op["name"].strip()
-                ]
-                if op_targets:
-                    targets = op_targets
+                for op in ops:
+                    if isinstance(op, dict) and isinstance(op.get("name"), str) and op["name"].strip():
+                        op_name = op["name"].strip()
+                        if op_name not in targets:
+                            targets.append(op_name)
         return "FS_WRITE", targets or ["*"]
 
     if low in _FS_READ_EXACT or low.startswith(("read_", "list_dir", "search_files", "find_file")):
-        targets = _extract_all_strs(
-            arg_map, ("path", "file_path", "directory", "dir", "pattern", "target", "name", "category")
-        )
+        targets = _extract_combined_strs(arg_map, ("path", "file_path", "directory", "dir"))
+        if not targets:
+            targets = _extract_first_key_strs(arg_map, ("pattern", "target", "name", "category"))
         return "FS_READ", targets or ["*"]
 
     if low in _NET_EGRESS_EXACT or low.startswith(("browser_", "web_", "http_", "fetch_")):
-        targets = _extract_all_strs(arg_map, ("url", "urls", "uri", "endpoint", "host", "domain", "query"))
-        if not targets and low.startswith("browser_"):
+        targets = _extract_combined_strs(arg_map, ("url", "urls", "uri", "endpoint", "host", "domain"))
+        if low.startswith("browser_"):
             code = arg_map.get("code")
             if isinstance(code, str) and code.strip():
-                urls_in_code = _URL_RE.findall(code)
-                if urls_in_code:
-                    targets = [u.rstrip(").,;'\"") for u in urls_in_code]
-                else:
+                urls_in_code = _URL_RE.findall(code[:MAX_SPEC_JSON_CHARS])
+                for raw_u in urls_in_code:
+                    cleaned_u = raw_u.rstrip(").,;'\"")
+                    if cleaned_u and cleaned_u not in targets:
+                        targets.append(cleaned_u)
+                if not targets:
                     targets = [low]
+        if not targets:
+            targets = _extract_first_key_strs(arg_map, ("query",))
         return "NET_EGRESS", targets or ["*"]
 
     if low in _DELEGATION_EXACT or low.startswith(("delegate_", "subagent_")):
-        targets = _extract_all_strs(arg_map, ("goal", "task", "prompt", "action", "agent", "target", "name", "job_id"))
-        if not targets:
-            tasks = arg_map.get("tasks")
-            if isinstance(tasks, list):
-                task_goals = [
-                    str(t.get("goal") or t.get("task") or "").strip()
-                    for t in tasks
-                    if isinstance(t, dict) and isinstance(t.get("goal") or t.get("task"), str)
-                    and str(t.get("goal") or t.get("task")).strip()
-                ]
-                if task_goals:
-                    targets = task_goals
+        targets = _extract_first_key_strs(
+            arg_map, ("goal", "task", "prompt", "action", "agent", "target", "name", "job_id")
+        )
+        tasks = arg_map.get("tasks")
+        if isinstance(tasks, list):
+            for t in tasks:
+                if isinstance(t, dict) and isinstance(t.get("goal") or t.get("task"), str):
+                    goal = str(t.get("goal") or t.get("task")).strip()
+                    if goal and goal not in targets:
+                        targets.append(goal)
         return "DELEGATION", targets or [low]
 
     return None, []
@@ -1877,7 +2037,7 @@ _METADATA_HOSTS: frozenset[str] = frozenset(
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
 _URL_RE = re.compile(r"https?://[^\s'\"<>]{1,512}", re.IGNORECASE)
 _COMMIT_SHA_RE = re.compile(r"@[0-9a-f]{40}\b")
-_PINNED_SPEC_RE = re.compile(r"^[A-Za-z0-9_.\-\[\]]+\s*==\s*[A-Za-z0-9._+\-]+$")
+_PINNED_SPEC_RE = re.compile(r"^[A-Za-z0-9_.\-\[\]]{1,128}[ \t]{0,8}==[ \t]{0,8}[A-Za-z0-9._+\-]{1,64}$")
 _SEVERITY_PENALTY: dict[str, int] = {"CRITICAL": 20, "HIGH": 15, "MEDIUM": 10, "LOW": 5}
 
 
@@ -1893,21 +2053,38 @@ def _score_to_grade(score: int) -> str:
     return "F"
 
 
-def _check_nesting_depth(obj: Any, *, max_depth: int = MAX_SPEC_DEPTH) -> None:
-    """Iteratively verify a parsed JSON structure does not exceed *max_depth*."""
+def _check_nesting_depth(
+    obj: Any,
+    *,
+    max_depth: int = MAX_SPEC_DEPTH,
+    max_nodes: int = MAX_SPEC_NODES,
+) -> None:
+    """Iteratively verify a parsed structure does not exceed *max_depth* or *max_nodes*."""
     stack: list[tuple[Any, int]] = [(obj, 1)]
+    visited = 0
     while stack:
         current, depth = stack.pop()
+        visited += 1
+        if visited > max_nodes:
+            raise ValueError(f"spec exceeds maximum node count of {max_nodes}")
         if depth > max_depth:
             raise ValueError(f"spec exceeds maximum nesting depth of {max_depth}")
         if isinstance(current, dict):
             for v in current.values():
                 if isinstance(v, (dict, list)):
                     stack.append((v, depth + 1))
+                else:
+                    visited += 1
+                    if visited > max_nodes:
+                        raise ValueError(f"spec exceeds maximum node count of {max_nodes}")
         elif isinstance(current, list):
             for v in current:
                 if isinstance(v, (dict, list)):
                     stack.append((v, depth + 1))
+                else:
+                    visited += 1
+                    if visited > max_nodes:
+                        raise ValueError(f"spec exceeds maximum node count of {max_nodes}")
 
 
 def _contains_structural_wildcard_scope(obj: Any) -> bool:
@@ -1986,8 +2163,8 @@ def _add_finding(
     )
 
 
-_YAML_INT_RE = re.compile(r"^[+-]?[0-9]+$")
-_YAML_FLOAT_RE = re.compile(r"^[+-]?(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$")
+_YAML_INT_RE = re.compile(r"^[+-]?[0-9]{1,32}$")
+_YAML_FLOAT_RE = re.compile(r"^[+-]?(?:[0-9]{1,32}\.[0-9]{0,32}|\.[0-9]{1,32})(?:[eE][+-]?[0-9]{1,4})?$")
 _YAML_BLOCK_SCALAR_INDICATORS: frozenset[str] = frozenset({"|", "|-", "|+", ">", ">-", ">+"})
 _SECRET_CONFIG_KEY_RE = re.compile(
     r"(?i)(?:^|_)(?:api[_-]?key|secret|password|passwd|token|private[_-]?key)(?:$|_)"
@@ -2203,6 +2380,8 @@ def _parse_yaml_subset(text: str) -> dict[str, Any]:
     booleans/nulls/numbers, comments, and literal/folded block scalars (``|``, ``>``).
     """
     cleaned_text = text.lstrip("\ufeff")
+    if len(cleaned_text) > MAX_SPEC_JSON_CHARS:
+        raise ValueError(f"YAML spec exceeds maximum length of {MAX_SPEC_JSON_CHARS} characters")
     raw_lines = cleaned_text.splitlines()
     if len(raw_lines) > MAX_YAML_LINES:
         raise ValueError(f"YAML spec exceeds maximum line count of {MAX_YAML_LINES}")
@@ -2895,15 +3074,23 @@ def audit_owasp(spec: Any, name: str | None = None, *, ctx: Any = None) -> dict[
 
     # Check 7: AGENT-SSRF-01 SSRF & Non-HTTPS Endpoints
     raw_urls: list[str] = []
+    seen_urls: set[str] = set()
     for ep in endpoints:
         if isinstance(ep, str):
-            raw_urls.append(ep.strip())
+            cand_u = ep.strip()
+            if cand_u and cand_u not in seen_urls:
+                seen_urls.add(cand_u)
+                raw_urls.append(cand_u)
         elif isinstance(ep, dict):
             for k in ("url", "uri", "endpoint", "base_url"):
                 if isinstance(ep.get(k), str):
-                    raw_urls.append(ep[k].strip())
+                    cand_u = ep[k].strip()
+                    if cand_u and cand_u not in seen_urls:
+                        seen_urls.add(cand_u)
+                        raw_urls.append(cand_u)
     for found_url in _URL_RE.findall(serialized):
-        if found_url not in raw_urls:
+        if found_url not in seen_urls:
+            seen_urls.add(found_url)
             raw_urls.append(found_url)
 
     ssrf_hits: list[str] = []
